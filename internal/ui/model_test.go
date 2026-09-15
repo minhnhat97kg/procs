@@ -663,3 +663,29 @@ func TestRunErrMapping(t *testing.T) {
 		})
 	}
 }
+
+// CPU/memory change without any event being emitted, so a quiet process would
+// keep whatever the view read when it started. The tick must refresh on a timer
+// as well as on a dirty flag.
+func TestMetricsRefreshWithoutEvents(t *testing.T) {
+	m, f := newModel("a")
+	m = press(m, tickMsg{}) // settle the first refresh
+	if got := m.procs[0].RSS; got != 0 {
+		t.Fatalf("fixture should start at RSS 0, got %d", got)
+	}
+
+	// The backend's numbers move, but nothing emits an event.
+	f.procs[0].RSS = 128 << 20
+	f.procs[0].CPU = 42.5
+
+	m = press(m, tickMsg{}) // too soon: still inside metricsRefresh
+	if m.procs[0].RSS != 0 {
+		t.Fatalf("refreshed before metricsRefresh elapsed")
+	}
+
+	m.lastRefresh = time.Now().Add(-metricsRefresh - time.Millisecond)
+	m = press(m, tickMsg{})
+	if m.procs[0].RSS != 128<<20 || m.procs[0].CPU != 42.5 {
+		t.Fatalf("metrics did not refresh on the timer: rss=%d cpu=%.1f", m.procs[0].RSS, m.procs[0].CPU)
+	}
+}

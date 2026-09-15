@@ -56,3 +56,17 @@ func TestNarrowRowKeepsStateWord(t *testing.T) {
 		}
 	}
 }
+
+// The CPU column is exactly five cells wide. %4.1f rounds 99.95 up to "100.0",
+// which is six — and a multi-core group legitimately reads above 100%.
+func TestFormatCPUCompactAlwaysFitsFiveCells(t *testing.T) {
+	for _, cpu := range []float64{-1, 0, 0.04, 9.9, 99.9, 99.94, 99.95, 100, 100.04, 250, 1599.9, 99999} {
+		got := formatCPUCompact(cpu)
+		if w := lipgloss.Width(got); w != 5 {
+			t.Errorf("formatCPUCompact(%v) = %q (%d cells), want exactly 5", cpu, got, w)
+		}
+	}
+	if got := formatCPUCompact(250); !strings.Contains(got, "250") {
+		t.Errorf("a multi-core reading must not be clamped: got %q", got)
+	}
+}

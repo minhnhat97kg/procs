@@ -170,9 +170,20 @@ var stateAbbrev = map[string]string{
 
 // formatCPUCompact is the list view's fixed 5-column CPU field, clamped
 // rather than widened for a pathological >=100% reading.
+// formatCPUCompact renders CPU in exactly five cells. Above 100% — a process
+// group spanning several cores, which is a real and useful reading — it drops
+// the decimal rather than clamping, so "250%" stays true and still fits.
+// The threshold is 99.95 because %4.1f rounds anything above it up to "100.0",
+// which is six cells and would shove the memory column off the row.
 func formatCPUCompact(cpu float64) string {
-	if cpu >= 100 {
-		cpu = 99.9
+	if cpu < 0 {
+		cpu = 0
+	}
+	if cpu >= 99.95 {
+		if cpu > 9999 {
+			cpu = 9999
+		}
+		return fmt.Sprintf("%4.0f%%", cpu)
 	}
 	return fmt.Sprintf("%4.1f%%", cpu)
 }

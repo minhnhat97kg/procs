@@ -35,6 +35,11 @@ type (
 
 const refreshEvery = 50 * time.Millisecond
 
+// metricsRefresh is how often the view re-reads the backend even when no event
+// arrived. CPU/memory are sampled once a second, so this only has to be fast
+// enough not to lag that visibly.
+const metricsRefresh = 500 * time.Millisecond
+
 type model struct {
 	be         proc.Backend
 	configPath string
@@ -44,11 +49,12 @@ type model struct {
 	prefixes []string // tree-connector string per row, aligned with visible; "" while filtering
 	cursor   int      // index into visible
 
-	focus    panel
-	mainView paneView // Logs or Info, while the main panel holds focus
-	maximize bool
-	follow   bool
-	dirty    bool
+	focus       panel
+	mainView    paneView // Logs or Info, while the main panel holds focus
+	maximize    bool
+	follow      bool
+	dirty       bool
+	lastRefresh time.Time
 
 	logs     viewport.Model
 	logLines []string // current selection's lines, from the backend on refresh
@@ -195,6 +201,7 @@ func (m *model) refresh() {
 		}
 	}
 	m.dirty = false
+	m.lastRefresh = time.Now()
 }
 
 // rebuildRows recomputes visible and prefixes from procs and the current
@@ -293,7 +300,11 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.waitEvent()
 
 	case tickMsg:
-		if m.dirty {
+		// Events only fire for log lines and state changes, but CPU/memory
+		// change on their own — a quiet process (no output, no state change)
+		// would otherwise show whatever it read the moment it started. Refresh
+		// on a timer too, at the sampler's own cadence.
+		if m.dirty || time.Since(m.lastRefresh) >= metricsRefresh {
 			m.refresh()
 		}
 		return m, tick()
