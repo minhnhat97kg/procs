@@ -11,7 +11,11 @@ import (
 
 	"github.com/creack/pty"
 	"github.com/nhathuynh/procs/internal/ring"
+	gopsproc "github.com/shirou/gopsutil/v4/process"
 )
+
+// sampleInterval is how often a running process's CPU/RSS are refreshed.
+const sampleInterval = time.Second
 
 // drainTimeout bounds how long run() waits for the pty-reader goroutine to
 // finish after cmd.Wait() returns. Normally the reader ends on its own once
@@ -38,6 +42,8 @@ type Process struct {
 	pid         int
 	exit        int
 	restarts    int
+	cpu         float64   // percent; sampled by sample(), read by Snapshot
+	rss         uint64    // bytes; sampled by sample(), read by Snapshot
 	consecutive int       // restarts since the last run that lasted >= stableAfter
 	runStarted  time.Time // set when a run (manual or automatic) begins Starting
 	userStopped bool
@@ -175,6 +181,7 @@ func (p *Process) run(done chan struct{}) {
 	if !stopped {
 		p.setState(Running)
 	}
+	sampleStop, sampleDone := p.startSampling(cmd.Process.Pid, stopped)
 
 	copied := make(chan struct{})
 	go func() {
@@ -190,6 +197,15 @@ func (p *Process) run(done chan struct{}) {
 	}()
 
 	werr := cmd.Wait()
+	// The run has ended: stop sampling and wait for the goroutine to zero
+	// p.cpu/p.rss before we go any further, so nothing downstream (a
+	// Snapshot() call racing us, or the restart below) can observe a stale
+	// reading. Joining here — like <-copied above — is what keeps sample()
+	// from outliving this run.
+	if sampleStop != nil {
+		close(sampleStop)
+		<-sampleDone
+	}
 	// Best-effort: give the reader goroutine a bounded window to drain
 	// whatever output is already sitting in the pty. In the normal case
 	// (no escaped descendants) it finishes almost immediately here, since
@@ -235,6 +251,64 @@ func (p *Process) run(done chan struct{}) {
 		p.setState(Failed)
 	}
 	p.scheduleRestart(code)
+}
+
+// startSampling launches the CPU/RSS sampling goroutine for a run that just
+// reached Running. It returns nil, nil (nothing to join) when the run was
+// actually stopped in the meantime, or when gopsutil could not attach to the
+// pid — in both cases p.cpu/p.rss simply stay at their zero value.
+func (p *Process) startSampling(pid int, stopped bool) (stop, done chan struct{}) {
+	if stopped {
+		return nil, nil
+	}
+	gp, err := gopsproc.NewProcess(int32(pid))
+	if err != nil {
+		return nil, nil
+	}
+	stop = make(chan struct{})
+	done = make(chan struct{})
+	go p.sample(gp, stop, done)
+	return stop, done
+}
+
+// sample refreshes p.cpu/p.rss on sampleInterval until stop is closed, then
+// zeroes both so a dead process never shows stale numbers. It is owned by
+// run(): started only once a run reaches Running and joined before run()
+// returns (see the `<-sampleDone` right after cmd.Wait() above), so it can
+// never outlive its run — the same hard-won pattern as the pty-reader
+// goroutine's `copied` join.
+//
+// Caveat (deliberate, not a bug): pid is the shell run() spawned above
+// (`exec.Command(shell(), "-c", p.cfg.Cmd)`), not the real workload — for a
+// command like "go run ./cmd/api" or "pnpm dev" the actual work happens in a
+// child of that shell, so CPU/RSS here read near zero. Per-process sampling
+// was chosen knowingly for v1; summing p.Children() is a later one-line
+// upgrade.
+func (p *Process) sample(gp *gopsproc.Process, stop, done chan struct{}) {
+	defer close(done)
+	ticker := time.NewTicker(sampleInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			p.mu.Lock()
+			p.cpu, p.rss = 0, 0
+			p.mu.Unlock()
+			return
+		case <-ticker.C:
+			// gopsutil's first CPUPercent() call returns either 0 or a
+			// since-process-start average, depending on platform; taken as
+			// given rather than building our own delta tracker (see spec).
+			cpu, _ := gp.CPUPercent()
+			var rss uint64
+			if mi, err := gp.MemoryInfo(); err == nil && mi != nil {
+				rss = mi.RSS
+			}
+			p.mu.Lock()
+			p.cpu, p.rss = cpu, rss
+			p.mu.Unlock()
+		}
+	}
 }
 
 func (p *Process) backoff() time.Duration {
@@ -382,6 +456,13 @@ func (p *Process) Logs() []string { return p.logs.Lines() }
 func (p *Process) Snapshot() Snapshot {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	var env map[string]string
+	if p.cfg.Env != nil {
+		env = make(map[string]string, len(p.cfg.Env))
+		for k, v := range p.cfg.Env {
+			env[k] = v
+		}
+	}
 	return Snapshot{
 		Name:      p.cfg.Name,
 		State:     p.state,
@@ -390,5 +471,10 @@ func (p *Process) Snapshot() Snapshot {
 		Restarts:  p.restarts,
 		Since:     p.since,
 		DependsOn: append([]string(nil), p.cfg.DependsOn...),
+		CPU:       p.cpu,
+		RSS:       p.rss,
+		Cmd:       p.cfg.Cmd,
+		Cwd:       p.cfg.Cwd,
+		Env:       env,
 	}
 }

@@ -308,3 +308,51 @@ func TestSnapshotCopiesDependsOn(t *testing.T) {
 		t.Fatalf("mutating the snapshot's slice mutated the config: %v", p.cfg.DependsOn)
 	}
 }
+
+// TestSnapshotCarriesMetricsAndConfig guards the Info view's data contract: a
+// running process reports a real PID plus its Cmd/Cwd/Env, and Env comes back
+// as a copy (same aliasing contract as TestSnapshotCopiesDependsOn). A
+// never-started process reports the zero values.
+func TestSnapshotCarriesMetricsAndConfig(t *testing.T) {
+	skipOnWindows(t)
+	cfg := Config{Name: "meta", Cmd: "sleep 1", Cwd: ".", Env: map[string]string{"PORT": "8080"}}
+	p := newProcess(cfg, func(Event) {})
+
+	zero := p.Snapshot()
+	if zero.PID != 0 || zero.CPU != 0 || zero.RSS != 0 {
+		t.Fatalf("never-started snapshot not zero: %+v", zero)
+	}
+
+	_ = p.Start()
+	waitState(t, p, Running, 3*time.Second)
+	got := p.Snapshot()
+	if got.PID == 0 {
+		t.Fatal("running process reports PID 0")
+	}
+	if got.Cmd != cfg.Cmd || got.Cwd != cfg.Cwd {
+		t.Fatalf("Cmd/Cwd = %q/%q, want %q/%q", got.Cmd, got.Cwd, cfg.Cmd, cfg.Cwd)
+	}
+	if got.Env["PORT"] != "8080" {
+		t.Fatalf("Env = %v", got.Env)
+	}
+	got.Env["PORT"] = "mutated"
+	if p.cfg.Env["PORT"] != "8080" {
+		t.Fatalf("mutating the snapshot's Env mutated the config: %v", p.cfg.Env)
+	}
+	_ = p.Stop()
+	waitState(t, p, Stopped, 3*time.Second)
+}
+
+// TestSamplerStopsAfterExit guards against a dead process showing stale CPU
+// or memory: once the run has ended, both must read 0.
+func TestSamplerStopsAfterExit(t *testing.T) {
+	skipOnWindows(t)
+	p := newProcess(Config{Name: "brief", Cmd: "true"}, func(Event) {})
+	_ = p.Start()
+	waitState(t, p, Stopped, 3*time.Second)
+	time.Sleep(50 * time.Millisecond) // short wait; no goroutine counting
+	got := p.Snapshot()
+	if got.CPU != 0 || got.RSS != 0 {
+		t.Fatalf("CPU/RSS not zeroed after exit: %+v", got)
+	}
+}

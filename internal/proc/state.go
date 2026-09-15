@@ -51,6 +51,16 @@ type Snapshot struct {
 	Restarts  int
 	Since     time.Time // last state change
 	DependsOn []string  // copy of the config's list; UI must not alias config state
+
+	// CPU and RSS are sampled by a background goroutine (see Process.sample)
+	// and read as-is here; both are 0 when not running. CPU is a percentage
+	// of one core, as gopsutil's Process.CPUPercent reports it.
+	CPU float64
+	RSS uint64 // bytes
+
+	Cmd string
+	Cwd string
+	Env map[string]string // copy of the config's map; UI must not alias config state
 }
 
 type EventKind int
