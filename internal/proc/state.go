@@ -44,12 +44,13 @@ type Config struct {
 
 // Snapshot is the read-only view handed to the UI.
 type Snapshot struct {
-	Name     string
-	State    State
-	PID      int
-	Exit     int
-	Restarts int
-	Since    time.Time // last state change
+	Name      string
+	State     State
+	PID       int
+	Exit      int
+	Restarts  int
+	Since     time.Time // last state change
+	DependsOn []string  // copy of the config's list; UI must not alias config state
 }
 
 type EventKind int

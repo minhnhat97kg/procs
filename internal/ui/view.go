@@ -139,13 +139,17 @@ func (m model) listPanel(w, h int) string {
 		}
 		p := m.procs[idx]
 		s := p.State.String()
+		prefix := m.prefixes[i]
 		extra := ""
 		if p.Restarts > 0 {
 			extra = fmt.Sprintf(" ↻%d", p.Restarts)
 		}
-		line := fmt.Sprintf("%s %-14s %s%s", stateStyle(s).Render(stateIcon(s)), p.Name, stateStyle(s).Render(s), dimStyle.Render(extra))
+		if len(p.DependsOn) > 1 {
+			extra += fmt.Sprintf(" +%d deps", len(p.DependsOn)-1)
+		}
+		line := prefix + fmt.Sprintf("%s %-14s %s%s", stateStyle(s).Render(stateIcon(s)), p.Name, stateStyle(s).Render(s), dimStyle.Render(extra))
 		if i == m.cursor && m.focus == panelList {
-			line = selStyle.Render(fmt.Sprintf("%s %-14s %s%s", stateIcon(s), p.Name, s, extra))
+			line = selStyle.Render(prefix + fmt.Sprintf("%s %-14s %s%s", stateIcon(s), p.Name, s, extra))
 		}
 		b.WriteString(line + "\n")
 	}

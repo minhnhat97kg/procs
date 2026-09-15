@@ -367,5 +367,13 @@ func (p *Process) Logs() []string { return p.logs.Lines() }
 func (p *Process) Snapshot() Snapshot {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return Snapshot{Name: p.cfg.Name, State: p.state, PID: p.pid, Exit: p.exit, Restarts: p.restarts, Since: p.since}
+	return Snapshot{
+		Name:      p.cfg.Name,
+		State:     p.state,
+		PID:       p.pid,
+		Exit:      p.exit,
+		Restarts:  p.restarts,
+		Since:     p.since,
+		DependsOn: append([]string(nil), p.cfg.DependsOn...),
+	}
 }

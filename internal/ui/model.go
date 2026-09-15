@@ -31,9 +31,10 @@ type model struct {
 	be         proc.Backend
 	configPath string
 
-	procs   []proc.Snapshot
-	visible []int // indexes into procs that pass the filter
-	cursor  int   // index into visible
+	procs    []proc.Snapshot
+	visible  []int    // indexes into procs, in tree row order (or filtered flat order)
+	prefixes []string // tree-connector string per row, aligned with visible; "" while filtering
+	cursor   int      // index into visible
 
 	focus    panel
 	maximize bool
@@ -130,7 +131,7 @@ func (m model) anyRunning() bool {
 // refresh pulls fresh state and logs from the backend (single source of truth).
 func (m *model) refresh() {
 	m.procs = m.be.List()
-	m.applyFilter()
+	m.rebuildRows()
 	if sel, ok := m.selected(); ok {
 		lines := m.be.Logs(sel.Name)
 		if sel.Name != m.selName {
@@ -164,12 +165,24 @@ func (m *model) refresh() {
 	m.dirty = false
 }
 
-func (m *model) applyFilter() {
+// rebuildRows recomputes visible and prefixes from procs and the current
+// filter. With no filter, rows are the depends_on tree (buildTree); a
+// process name is usually its own dependents' parent too, so filtering by
+// name typically removes parents and leaves an incomplete tree — drawing
+// half a tree reads worse than a flat list, so a filter falls back to one
+// (matches only, config order, empty prefixes) and the tree returns once the
+// filter clears.
+func (m *model) rebuildRows() {
 	q := strings.ToLower(m.filter.Value())
-	m.visible = nil
-	for i, p := range m.procs {
-		if q == "" || strings.Contains(strings.ToLower(p.Name), q) {
-			m.visible = append(m.visible, i)
+	if q == "" {
+		m.visible, m.prefixes = buildTree(m.procs)
+	} else {
+		m.visible, m.prefixes = nil, nil
+		for i, p := range m.procs {
+			if strings.Contains(strings.ToLower(p.Name), q) {
+				m.visible = append(m.visible, i)
+				m.prefixes = append(m.prefixes, "")
+			}
 		}
 	}
 	if m.cursor >= len(m.visible) {
@@ -326,7 +339,7 @@ func (m model) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.focus = panelList
 		} else if m.filter.Value() != "" {
 			m.filter.SetValue("")
-			m.applyFilter()
+			m.rebuildRows()
 			m.dirty = true
 		}
 	case "s", "d", "r":
@@ -413,7 +426,7 @@ func (m model) updateFilterInput(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.filter.SetValue("")
 		m.filtering = false
 		m.filter.Blur()
-		m.applyFilter()
+		m.rebuildRows()
 		return m, nil
 	case "enter":
 		m.filtering = false
@@ -422,7 +435,7 @@ func (m model) updateFilterInput(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 	var cmd tea.Cmd
 	m.filter, cmd = m.filter.Update(k)
-	m.applyFilter()
+	m.rebuildRows()
 	return m, cmd
 }
 

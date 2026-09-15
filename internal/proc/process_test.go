@@ -302,3 +302,21 @@ func TestStopReturnsWhenDescendantHoldsPty(t *testing.T) {
 		t.Fatalf("Stop did not return within grace+drain+1s (elapsed %v)", time.Since(start))
 	}
 }
+
+// TestSnapshotCopiesDependsOn guards the read-only-view contract: Snapshot
+// must hand back a copy of the config's DependsOn slice, not the slice
+// itself, so a caller (the UI) can never mutate config state through it.
+func TestSnapshotCopiesDependsOn(t *testing.T) {
+	cfg := Config{Name: "web", DependsOn: []string{"api", "cache"}}
+	p := newProcess(cfg, func(Event) {})
+
+	got := p.Snapshot().DependsOn
+	if len(got) != 2 || got[0] != "api" || got[1] != "cache" {
+		t.Fatalf("DependsOn = %v, want [api cache]", got)
+	}
+
+	got[0] = "mutated"
+	if p.cfg.DependsOn[0] != "api" {
+		t.Fatalf("mutating the snapshot's slice mutated the config: %v", p.cfg.DependsOn)
+	}
+}
