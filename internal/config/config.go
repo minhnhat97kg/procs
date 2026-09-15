@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -55,6 +56,14 @@ func Find(start string) (string, error) {
 func Load(path string) ([]proc.Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
+		// os.ReadFile returns a *PathError whose own Error() already embeds
+		// path (e.g. "open /x: no such file or directory"); wrapping that
+		// whole error under our "%s: " prefix duplicates it. Wrap just the
+		// underlying error instead — still satisfies errors.Is(err,
+		// os.ErrNotExist) since *fs.PathError.Err is the raw syscall error.
+		if pe, ok := err.(*fs.PathError); ok {
+			err = pe.Err
+		}
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	var doc yaml.Node

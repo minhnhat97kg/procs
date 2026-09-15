@@ -46,6 +46,13 @@ type Process struct {
 	readyOnce   sync.Once
 
 	logs *ring.Buffer
+	// emit publishes an Event. It is called from run() and its pty-reader
+	// goroutine, either of which may outlive a Stop() call or even the
+	// Process's own logical lifetime (see run()'s drainTimeout comment on the
+	// escaped-descendant case), so emit must be safe to call from a goroutine
+	// that outlives its run and must never block. Manager.emit's non-blocking
+	// send (a full subscriber's channel is skipped, not waited on) is what
+	// guarantees that; do not replace it with anything that can block.
 	emit func(Event)
 }
 
