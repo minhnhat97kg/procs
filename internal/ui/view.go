@@ -179,7 +179,10 @@ func (m model) footer() string {
 	}
 	parts = append([]string{k("?", "help")}, parts...)
 	parts = append(parts, k("+", "max"), k("q", "quit"))
-	return lipgloss.NewStyle().Width(m.w).MaxWidth(m.w).Render(" " + strings.Join(parts, "  "))
+	// MaxWidth truncates; lipgloss's Width alone would WRAP to multiple
+	// lines instead, which breaks View()'s bodyH := m.h - 1 assumption that
+	// the footer is exactly one line.
+	return lipgloss.NewStyle().MaxWidth(m.w).Render(" " + strings.Join(parts, "  "))
 }
 
 func (m model) helpView() string {

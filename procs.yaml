@@ -1,0 +1,7 @@
+tick:
+  cmd: while true; do echo "tick $(date +%T)"; sleep 1; done
+build:
+  cmd: go build ./... && echo built
+once:
+  cmd: echo hello from procs
+  depends_on: [build]

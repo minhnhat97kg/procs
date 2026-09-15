@@ -13,6 +13,7 @@ import (
 
 	"github.com/nhathuynh/procs/internal/config"
 	"github.com/nhathuynh/procs/internal/proc"
+	"github.com/nhathuynh/procs/internal/ui"
 )
 
 const usage = `usage:
@@ -155,5 +156,5 @@ func runHeadless(ctx context.Context, be proc.Backend) error {
 }
 
 func runTUI(ctx context.Context, be proc.Backend, path string) error {
-	return fmt.Errorf("TUI not implemented yet; use --no-tui")
+	return ui.Run(ctx, be, path)
 }
