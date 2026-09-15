@@ -135,7 +135,7 @@ web:
 
 - `${VAR}` trong `cmd`/`env` expand bằng `os.ExpandEnv` lúc load.
 - Validate: tên không rỗng, `cmd` bắt buộc, `restart` thuộc enum, `stop_grace` parse được, `depends_on` trỏ tên có thật, không cycle. Lỗi kèm tên process, exit 2, không mở TUI.
-- Thứ tự process = thứ tự xuất hiện trong file (yaml.v3 `MapSlice`/ordered decode).
+- Thứ tự process = thứ tự xuất hiện trong file: decode qua `yaml.Node` (yaml.v3 không giữ thứ tự khi decode thẳng vào map).
 
 ## CLI (`cmd/procs`) — `flag` stdlib
 
