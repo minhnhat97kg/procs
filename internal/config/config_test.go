@@ -1,0 +1,108 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/nhathuynh/procs/internal/proc"
+)
+
+func write(t *testing.T, dir, body string) string {
+	t.Helper()
+	p := filepath.Join(dir, "procs.yaml")
+	if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestLoadOrderedAndDefaults(t *testing.T) {
+	t.Setenv("PORT", "9000")
+	p := write(t, t.TempDir(), `
+zeta:
+  cmd: go run ./cmd/api
+  cwd: backend
+  env: { PORT: "${PORT}" }
+  restart: on-failure
+  stop_grace: 5s
+alpha:
+  cmd: pnpm dev ${PORT}
+  depends_on: [zeta]
+`)
+	cfgs, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfgs) != 2 || cfgs[0].Name != "zeta" || cfgs[1].Name != "alpha" {
+		t.Fatalf("order/len wrong: %+v", cfgs)
+	}
+	z := cfgs[0]
+	if z.Cwd != filepath.Join(filepath.Dir(p), "backend") {
+		t.Fatalf("cwd not resolved relative to file: %s", z.Cwd)
+	}
+	if z.Env["PORT"] != "9000" || !strings.HasSuffix(cfgs[1].Cmd, "9000") {
+		t.Fatalf("env not expanded: %+v %+v", z.Env, cfgs[1].Cmd)
+	}
+	if z.Restart != proc.RestartOnFailure || z.StopGrace != 5*time.Second {
+		t.Fatalf("fields: %+v", z)
+	}
+	a := cfgs[1]
+	if a.Restart != proc.RestartNo || a.StopGrace != proc.DefaultStopGrace || a.Cwd != filepath.Dir(p) {
+		t.Fatalf("defaults: %+v", a)
+	}
+}
+
+func TestLoadValidation(t *testing.T) {
+	cases := []struct{ name, body, want string }{
+		{"missing cmd", "a:\n  cwd: .\n", "a: cmd is required"},
+		{"bad restart", "a:\n  cmd: x\n  restart: sometimes\n", `a: restart must be one of no, on-failure, always`},
+		{"bad grace", "a:\n  cmd: x\n  stop_grace: soon\n", "a: stop_grace"},
+		{"unknown dep", "a:\n  cmd: x\n  depends_on: [b]\n", `a: depends_on "b" does not exist`},
+		{"cycle", "a:\n  cmd: x\n  depends_on: [b]\nb:\n  cmd: y\n  depends_on: [a]\n", "cycle"},
+		{"not a map", "- a\n- b\n", "top level must be a map"},
+		{"unknown key", "a:\n  cmd: x\n  command: y\n", `a: unknown field "command"`},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			p := write(t, t.TempDir(), c.body)
+			_, err := Load(p)
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("want %q in error, got %v", c.want, err)
+			}
+			if !strings.HasPrefix(err.Error(), p+": ") {
+				t.Fatalf("error must be prefixed with path: %v", err)
+			}
+		})
+	}
+}
+
+func TestFindWalksUpToGitRoot(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	want := write(t, root, "a:\n  cmd: x\n")
+	deep := filepath.Join(root, "x", "y")
+	if err := os.MkdirAll(deep, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Find(deep)
+	if err != nil || got != want {
+		t.Fatalf("got %q err %v", got, err)
+	}
+}
+
+func TestFindStopsAtGitRoot(t *testing.T) {
+	outer := t.TempDir()
+	write(t, outer, "a:\n  cmd: x\n") // above the git root: must NOT be found
+	root := filepath.Join(outer, "repo")
+	if err := os.MkdirAll(filepath.Join(root, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Find(root); err == nil {
+		t.Fatal("found procs.yaml above the git root")
+	}
+}
