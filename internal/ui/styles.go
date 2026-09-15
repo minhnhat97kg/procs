@@ -15,7 +15,6 @@ var (
 	dimStyle    = lipgloss.NewStyle().Foreground(colDim)
 	keyStyle    = lipgloss.NewStyle().Foreground(colKey).Bold(true)
 	selStyle    = lipgloss.NewStyle().Reverse(true)
-	matchStyle  = lipgloss.NewStyle().Reverse(true).Foreground(colWarn)
 )
 
 func stateStyle(s string) lipgloss.Style {

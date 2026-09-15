@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 	"github.com/nhathuynh/procs/internal/proc"
 )
 
@@ -402,7 +403,7 @@ func TestViewDoesNotPanic(t *testing.T) {
 func TestViewRendersPanelsAndFooter(t *testing.T) {
 	m, _ := newModel("api", "web", "worker")
 	v := m.View()
-	for _, want := range []string{"api", "web", "worker", "Status", "Processes", "Logs: api", "?"} {
+	for _, want := range []string{"api", "web", "worker", "Status", "Processes", "Logs: api", "help", "quit"} {
 		if !strings.Contains(v, want) {
 			t.Fatalf("View() missing %q\n---\n%s", want, v)
 		}
@@ -413,6 +414,46 @@ func TestViewRendersPanelsAndFooter(t *testing.T) {
 	v = m.View()
 	if strings.Contains(v, "Processes") {
 		t.Fatalf("maximized logs view should not contain Processes title\n---\n%s", v)
+	}
+}
+
+func TestViewNarrowTerminalRendersSinglePanel(t *testing.T) {
+	m, _ := newModel("api", "web")
+	m = press(m, tea.WindowSizeMsg{Width: 40, Height: 20})
+	v := m.View()
+	if strings.Contains(v, "Status") {
+		t.Fatalf("narrow view should drop the status panel\n---\n%s", v)
+	}
+	hasList, hasLogs := strings.Contains(v, "Processes"), strings.Contains(v, "Logs:")
+	if hasList == hasLogs {
+		t.Fatalf("narrow view should show exactly one panel title, got list=%v logs=%v\n---\n%s", hasList, hasLogs, v)
+	}
+	for i, l := range strings.Split(v, "\n") {
+		if w := lipgloss.Width(l); w > 40 {
+			t.Fatalf("line %d is %d cells wide, want <= 40: %q", i, w, l)
+		}
+	}
+}
+
+func TestViewSurvivesTinySizes(t *testing.T) {
+	m, _ := newModel("a", "b")
+	for _, w := range []int{1, 2, 3, 5} {
+		for _, h := range []int{1, 2, 3, 5} {
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						t.Fatalf("panic at w=%d h=%d: %v", w, h, r)
+					}
+				}()
+				m2 := press(m, tea.WindowSizeMsg{Width: w, Height: h})
+				v := m2.View()
+				for i, l := range strings.Split(v, "\n") {
+					if lw := lipgloss.Width(l); lw > w {
+						t.Fatalf("w=%d h=%d line %d is %d cells wide: %q", w, h, i, lw, l)
+					}
+				}
+			}()
+		}
 	}
 }
 

@@ -8,6 +8,14 @@ import (
 	"github.com/nhathuynh/procs/internal/proc"
 )
 
+// minTwoColWidth is the narrowest total width that can fit the two-column
+// layout: listWidth pins the left column at a 28-column floor regardless of
+// m.w, so below this threshold m.w-lw leaves the log pane 0 or negative
+// columns and the side-by-side layout tears (frame()'s clamps stop it from
+// panicking, but not from rendering a border narrower than its content).
+// 60 = 28 (list floor) + a usable log pane.
+const minTwoColWidth = 60
+
 func (m model) View() string {
 	if m.w == 0 || m.h == 0 {
 		return ""
@@ -24,6 +32,14 @@ func (m model) View() string {
 		body = m.logsPanel(m.w, bodyH)
 	case m.maximize:
 		body = m.listPanel(m.w, bodyH)
+	case m.w < minTwoColWidth:
+		// Too narrow for the two-column layout (see minTwoColWidth): show
+		// only the focused panel full-width, same as maximize.
+		if m.focus == panelLogs {
+			body = m.logsPanel(m.w, bodyH)
+		} else {
+			body = m.listPanel(m.w, bodyH)
+		}
 	default:
 		lw := listWidth(m.w)
 		statusH := 4 // 2 lines + border
@@ -71,7 +87,23 @@ func frame(title, content string, w, h int, active bool) string {
 		Border(lipgloss.RoundedBorder()).BorderTop(false).BorderForeground(color).
 		Width(innerW).Height(innerH).
 		Render(strings.Join(lines, "\n"))
-	return top + "\n" + body
+	out := top + "\n" + body
+
+	// Hard safety net: at w<=2 the border corners alone ("╭─"/"╮") already
+	// exceed w, and lipgloss's own MaxWidth(0) is a no-op (0 means
+	// "unconstrained"), so the arithmetic above cannot guarantee every line
+	// fits when w is smaller than the border needs. Clamp each rendered line
+	// to w directly; a no-op for every normal (w>=~4) size.
+	if w > 0 {
+		rows := strings.Split(out, "\n")
+		for i, r := range rows {
+			if lipgloss.Width(r) > w {
+				rows[i] = lipgloss.NewStyle().MaxWidth(w).Render(r)
+			}
+		}
+		out = strings.Join(rows, "\n")
+	}
+	return out
 }
 
 func (m model) statusPanel(w, h int) string {
@@ -121,11 +153,14 @@ func (m model) logsPanel(w, h int) string {
 	if sel, ok := m.selected(); ok {
 		title = "Logs: " + sel.Name
 	}
-	if !m.follow {
-		title += dimStyle.Render(" (paused)")
-	}
+	// Plain suffix first: dimStyle.Render below emits its own reset code,
+	// which would otherwise cancel frame()'s outer titleStyle for anything
+	// appended after it inside the same title string.
 	if len(m.matches) > 0 {
 		title += fmt.Sprintf(" [%d/%d]", m.matchIdx+1, len(m.matches))
+	}
+	if !m.follow {
+		title += dimStyle.Render(" (paused)")
 	}
 	content := m.logs.View()
 	if m.searching {
