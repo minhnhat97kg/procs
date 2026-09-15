@@ -20,6 +20,15 @@ import (
 // forever; after drainTimeout we close the master ourselves to unblock it.
 const drainTimeout = time.Second
 
+// restartBase is the initial restart backoff delay; a package var so tests
+// can shrink it.
+var restartBase = time.Second
+
+const (
+	backoffCap  = 30 * time.Second // ceiling for the exponential backoff
+	stableAfter = 10 * time.Second // a run lasting this long resets the backoff
+)
+
 type Process struct {
 	cfg Config
 
@@ -29,6 +38,8 @@ type Process struct {
 	pid         int
 	exit        int
 	restarts    int
+	consecutive int       // restarts since the last run that lasted >= stableAfter
+	runStarted  time.Time // set when a run (manual or automatic) begins Starting
 	userStopped bool
 	done        chan struct{} // closed when the current run's Wait returned
 	ready       chan struct{} // closed the first time we reach Running
@@ -65,8 +76,11 @@ func shell() string {
 	return "/bin/sh"
 }
 
-// setState is the only writer of p.state and the only emitter of StateChanged.
-// Callers must NOT hold p.mu.
+// setState is the writer of p.state and emitter of StateChanged for every
+// transition except two, which are inlined under p.mu instead: Stop()'s
+// eligibility-check-and-transition to Stopping, and
+// transitionToStartingLocked's transition to Starting (used by both Start
+// and startIfNotStopped). Callers must NOT hold p.mu.
 func (p *Process) setState(s State) {
 	p.mu.Lock()
 	p.state = s
@@ -85,7 +99,17 @@ func (p *Process) logf(format string, args ...any) {
 	p.emit(Event{Kind: LogLine, Name: p.cfg.Name, Line: line})
 }
 
+// transitionToStartingLocked moves the process to Starting. Caller holds p.mu.
+func (p *Process) transitionToStartingLocked() {
+	p.state = Starting
+	p.since = time.Now()
+	p.done = make(chan struct{})
+	p.runStarted = time.Now() // measures the whole attempt, for the stability check
+}
+
 // Start spawns the process asynchronously. Error only if it is already live.
+// Start is the user entry point: it clears userStopped, so a process the
+// user previously stopped can be started again.
 func (p *Process) Start() error {
 	p.mu.Lock()
 	switch p.state {
@@ -94,13 +118,29 @@ func (p *Process) Start() error {
 		return fmt.Errorf("%s: already %s", p.cfg.Name, p.state)
 	}
 	p.userStopped = false
-	p.done = make(chan struct{})
+	p.transitionToStartingLocked()
 	done := p.done
 	p.mu.Unlock()
-
-	p.setState(Starting)
+	p.emit(Event{Kind: StateChanged, Name: p.cfg.Name, State: Starting})
 	go p.run(done)
 	return nil
+}
+
+// startIfNotStopped atomically moves a non-live process to Starting unless the
+// user has stopped it. It is the entry point for automatic starts (restart
+// policy, dependency waiters), where a racing Stop() must win.
+func (p *Process) startIfNotStopped() bool {
+	p.mu.Lock()
+	if p.userStopped || p.state == Starting || p.state == Running || p.state == Stopping {
+		p.mu.Unlock()
+		return false
+	}
+	p.transitionToStartingLocked()
+	done := p.done
+	p.mu.Unlock()
+	p.emit(Event{Kind: StateChanged, Name: p.cfg.Name, State: Starting})
+	go p.run(done)
+	return true
 }
 
 func (p *Process) run(done chan struct{}) {
@@ -121,6 +161,7 @@ func (p *Process) run(done chan struct{}) {
 		p.mu.Unlock()
 		p.logf("procs: spawn failed: %v", err)
 		p.setState(Failed)
+		p.scheduleRestart(-1)
 		return
 	}
 	p.mu.Lock()
@@ -192,6 +233,46 @@ func (p *Process) run(done chan struct{}) {
 	default:
 		p.setState(Failed)
 	}
+	p.scheduleRestart(code)
+}
+
+func (p *Process) backoff() time.Duration {
+	p.mu.Lock()
+	n := p.consecutive
+	p.mu.Unlock()
+	d := restartBase
+	for i := 0; i < n; i++ {
+		d *= 2
+		if d >= backoffCap {
+			return backoffCap
+		}
+	}
+	return d
+}
+
+// scheduleRestart is called from run() after the final state is set.
+func (p *Process) scheduleRestart(code int) {
+	p.mu.Lock()
+	policy, stopped := p.cfg.Restart, p.userStopped
+	stable := time.Since(p.runStarted) >= stableAfter
+	if stable {
+		p.consecutive = 0
+	}
+	p.mu.Unlock()
+
+	if stopped || policy == RestartNo || (policy == RestartOnFailure && code == 0) {
+		return
+	}
+	delay := p.backoff()
+	p.logf("procs: restarting in %s", delay)
+	time.AfterFunc(delay, func() {
+		if p.startIfNotStopped() {
+			p.mu.Lock()
+			p.restarts++
+			p.consecutive++
+			p.mu.Unlock()
+		}
+	})
 }
 
 func (p *Process) pgid() int {
@@ -213,8 +294,23 @@ func (p *Process) pgid() int {
 // SIGKILLs. It always returns once the process is gone.
 func (p *Process) Stop() error {
 	p.mu.Lock()
+	// userStopped is set unconditionally, even when the process is not
+	// currently live: this is also what cancels a restart already scheduled
+	// by scheduleRestart's time.AfterFunc (startIfNotStopped checks it
+	// before spawning). Without this, calling Stop() in the window between
+	// a run ending and its pending backoff timer firing would be a silent
+	// no-op and the restart loop would continue regardless.
+	p.userStopped = true
 	if p.state != Running && p.state != Starting {
+		done := p.done
 		p.mu.Unlock()
+		// The run that got us here may still be mid-return (e.g. inside
+		// scheduleRestart/backoff, having just armed a restart timer that
+		// will see userStopped and refuse). Wait for it so Stop's caller
+		// never observes a straggling goroutine from the last run once
+		// Stop has returned; done is already closed in the common case
+		// (process fully quiesced), so this does not block.
+		<-done
 		return nil
 	}
 	// The eligibility check and the Stopping transition happen under the
@@ -223,7 +319,6 @@ func (p *Process) Stop() error {
 	// between the check and the write and land a terminal state (Failed)
 	// that setState(Stopping) would then stomp, stranding state in
 	// Stopping forever with no goroutine left to move it.
-	p.userStopped = true
 	p.state = Stopping
 	p.since = time.Now()
 	name := p.cfg.Name

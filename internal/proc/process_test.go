@@ -174,6 +174,111 @@ func TestStopDuringStartingReachesTerminalState(t *testing.T) {
 	}
 }
 
+func TestRestartOnFailureBackoff(t *testing.T) {
+	skipOnWindows(t)
+	old := restartBase
+	restartBase = 10 * time.Millisecond
+	t.Cleanup(func() { restartBase = old })
+
+	p := newProcess(Config{Name: "flaky", Cmd: "exit 1", Restart: RestartOnFailure}, func(Event) {})
+	_ = p.Start()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && p.Snapshot().Restarts < 3 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if r := p.Snapshot().Restarts; r < 3 {
+		t.Fatalf("restarts=%d, want >= 3", r)
+	}
+	// 3 restarts at 10,20,40ms base = 70ms minimum; 3s deadline proves it isn't stuck.
+	_ = p.Stop()
+}
+
+func TestOnFailureDoesNotRestartCleanExit(t *testing.T) {
+	skipOnWindows(t)
+	p := newProcess(Config{Name: "ok", Cmd: "true", Restart: RestartOnFailure}, func(Event) {})
+	_ = p.Start()
+	waitState(t, p, Stopped, 3*time.Second)
+	time.Sleep(100 * time.Millisecond)
+	if r := p.Snapshot().Restarts; r != 0 {
+		t.Fatalf("restarted clean exit %d times", r)
+	}
+}
+
+func TestAlwaysRestartsCleanExit(t *testing.T) {
+	skipOnWindows(t)
+	old := restartBase
+	restartBase = 10 * time.Millisecond
+	t.Cleanup(func() { restartBase = old })
+	p := newProcess(Config{Name: "loop", Cmd: "true", Restart: RestartAlways}, func(Event) {})
+	_ = p.Start()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && p.Snapshot().Restarts < 2 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if p.Snapshot().Restarts < 2 {
+		t.Fatal("always policy did not restart")
+	}
+	_ = p.Stop()
+}
+
+func TestUserStopDisablesRestart(t *testing.T) {
+	skipOnWindows(t)
+	old := restartBase
+	restartBase = 10 * time.Millisecond
+	t.Cleanup(func() { restartBase = old })
+	p := newProcess(Config{Name: "svc", Cmd: "sleep 100", Restart: RestartAlways}, func(Event) {})
+	_ = p.Start()
+	waitState(t, p, Running, 3*time.Second)
+	_ = p.Stop()
+	waitState(t, p, Stopped, 3*time.Second)
+	time.Sleep(200 * time.Millisecond)
+	if s := p.Snapshot(); s.State != Stopped || s.Restarts != 0 {
+		t.Fatalf("restarted after user stop: %+v", s)
+	}
+}
+
+func TestBackoffCurve(t *testing.T) {
+	old := restartBase
+	restartBase = time.Second
+	t.Cleanup(func() { restartBase = old })
+	p := newProcess(Config{Name: "b"}, func(Event) {})
+	want := []time.Duration{1 * time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 16 * time.Second, 30 * time.Second, 30 * time.Second}
+	for i, w := range want {
+		p.mu.Lock()
+		p.consecutive = i
+		p.mu.Unlock()
+		if got := p.backoff(); got != w {
+			t.Fatalf("n=%d got %v want %v", i, got, w)
+		}
+	}
+}
+
+func TestAutomaticStartLosesToStop(t *testing.T) {
+	skipOnWindows(t)
+	old := restartBase
+	restartBase = 10 * time.Millisecond
+	t.Cleanup(func() { restartBase = old })
+
+	p := newProcess(Config{Name: "race-restart", Cmd: "sleep 100", Restart: RestartAlways}, func(Event) {})
+	_ = p.Start()
+	waitState(t, p, Running, 3*time.Second)
+	_ = p.Stop()
+	waitState(t, p, Stopped, 3*time.Second)
+	// Give the pending restart timer(s) a chance to fire; startIfNotStopped
+	// must see userStopped and refuse, so no restart should happen.
+	time.Sleep(100 * time.Millisecond)
+	if s := p.Snapshot(); s.State != Stopped || s.Restarts != 0 {
+		t.Fatalf("automatic start won the race: %+v", s)
+	}
+
+	// A direct, user-initiated Start() must still work afterward.
+	if err := p.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waitState(t, p, Running, 3*time.Second)
+	_ = p.Stop()
+}
+
 func TestStopReturnsWhenDescendantHoldsPty(t *testing.T) {
 	skipOnWindows(t)
 	if _, err := exec.LookPath("setsid"); err != nil {
