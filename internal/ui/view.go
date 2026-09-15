@@ -32,14 +32,14 @@ func (m model) View() string {
 	var body string
 	switch {
 	case m.maximize && m.focus == panelLogs:
-		body = m.logsPanel(m.w, bodyH)
+		body = m.mainPanel(m.w, bodyH)
 	case m.maximize:
 		body = m.listPanel(m.w, bodyH)
 	case m.w < minTwoColWidth:
 		// Too narrow for the two-column layout (see minTwoColWidth): show
 		// only the focused panel full-width, same as maximize.
 		if m.focus == panelLogs {
-			body = m.logsPanel(m.w, bodyH)
+			body = m.mainPanel(m.w, bodyH)
 		} else {
 			body = m.listPanel(m.w, bodyH)
 		}
@@ -50,9 +50,20 @@ func (m model) View() string {
 			m.statusPanel(lw, statusH),
 			m.listPanel(lw, bodyH-statusH),
 		)
-		body = lipgloss.JoinHorizontal(lipgloss.Top, left, m.logsPanel(m.w-lw, bodyH))
+		body = lipgloss.JoinHorizontal(lipgloss.Top, left, m.mainPanel(m.w-lw, bodyH))
 	}
 	return lipgloss.JoinVertical(lipgloss.Left, body, footer)
+}
+
+// mainPanel renders whichever view the main panel currently holds (see
+// paneView): Logs, or Info. Both share the exact w×h the two-column/maximize/
+// narrow branches above compute, so layout() (which only sizes the Logs
+// viewport) does not need to know about Info at all.
+func (m model) mainPanel(w, h int) string {
+	if m.mainView == viewInfo {
+		return m.infoPanel(w, h)
+	}
+	return m.logsPanel(w, h)
 }
 
 // frame draws a bordered panel of exactly w×h with the title in the top border.
@@ -187,10 +198,13 @@ func (m model) logsPanel(w, h int) string {
 func (m model) footer() string {
 	k := func(key, desc string) string { return keyStyle.Render(key) + " " + desc }
 	var parts []string
-	if m.focus == panelList {
+	switch {
+	case m.focus == panelList:
 		parts = []string{k("⏎", "logs"), k("s", "start"), k("d", "stop"), k("r", "restart"), k("/", "filter")}
-	} else {
-		parts = []string{k("esc", "back"), k("f", "follow"), k("/", "search"), k("n/N", "next/prev")}
+	case m.mainView == viewInfo:
+		parts = []string{k("esc", "back"), k("i", "logs")}
+	default:
+		parts = []string{k("esc", "back"), k("i", "info"), k("f", "follow"), k("/", "search"), k("n/N", "next/prev")}
 	}
 	parts = append([]string{k("?", "help")}, parts...)
 	parts = append(parts, k("+", "max"), k("q", "quit"))
@@ -205,6 +219,7 @@ func (m model) helpView() string {
 		"j/k ↑/↓      move          Enter/Tab   focus logs",
 		"Esc          back to list  +           maximize panel",
 		"s / d / r    start/stop/restart selected",
+		"i            (main panel) switch Logs/Info view",
 		"f            toggle follow / (list) filter  / (logs) search",
 		"n / N        next/prev match",
 		"q / Ctrl+C   quit (asks if something is running)",

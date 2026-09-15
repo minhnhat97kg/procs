@@ -20,6 +20,14 @@ const (
 	panelLogs
 )
 
+// paneView selects what the main panel shows while it holds focus.
+type paneView int
+
+const (
+	viewLogs paneView = iota
+	viewInfo
+)
+
 type (
 	eventMsg proc.Event
 	tickMsg  struct{}
@@ -37,6 +45,7 @@ type model struct {
 	cursor   int      // index into visible
 
 	focus    panel
+	mainView paneView // Logs or Info, while the main panel holds focus
 	maximize bool
 	follow   bool
 	dirty    bool
@@ -382,7 +391,24 @@ func (m model) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			_ = err // surfaced via state change; nothing else to do in v1
 			m.dirty = true
 		}
+	case "i":
+		// Only meaningful for the main panel; the list has no Info view of
+		// its own. Tab already means "toggle focus" everywhere (see
+		// TestEnterTabEscSwitchFocus) and overloading it to also mean
+		// "switch view" only while the main panel is focused reads as two
+		// different keys wearing one label, so the view switch gets its own
+		// key instead.
+		if m.focus == panelLogs {
+			if m.mainView == viewLogs {
+				m.mainView = viewInfo
+			} else {
+				m.mainView = viewLogs
+			}
+		}
 	case "f":
+		if m.focus == panelLogs && m.mainView != viewLogs {
+			break // follow is a Logs-only concept
+		}
 		m.follow = !m.follow
 		if m.follow {
 			m.logs.GotoBottom()
@@ -391,12 +417,16 @@ func (m model) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if m.focus == panelList {
 			m.filtering = true
 			m.filter.Focus()
-		} else {
+		} else if m.mainView == viewLogs {
 			m.searching = true
 			m.search.Focus()
 			m.layout() // shrink the viewport by one line for the search box
 		}
+		// else: Info view has nothing to search.
 	case "n", "N":
+		if m.focus == panelLogs && m.mainView != viewLogs {
+			break // match navigation is a Logs-only concept
+		}
 		if len(m.matches) > 0 {
 			if k.String() == "n" {
 				m.matchIdx = (m.matchIdx + 1) % len(m.matches)
