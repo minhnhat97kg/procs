@@ -96,6 +96,25 @@ func signalContext() (context.Context, context.CancelFunc) {
 	return signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 }
 
+// armForceExit gives the user an escape hatch from shutdown: StopAll's
+// deferred drain can take up to stop_grace (10s default) per stubborn
+// process, and signalContext's own registration only cancels ctx once — a
+// second SIGINT/SIGTERM after that lands in a channel nobody reads. Once ctx
+// is done (shutdown has begun), a second signal instead exits immediately.
+// Registering only after <-ctx.Done() (rather than up front) matters: it
+// guarantees this cannot fire on the *first* signal, since a signal that
+// occurred before a channel is registered is never delivered to it.
+func armForceExit(ctx context.Context) {
+	go func() {
+		<-ctx.Done()
+		ch := make(chan os.Signal, 1)
+		signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM)
+		<-ch
+		fmt.Fprintln(os.Stderr, "procs: second signal, exiting immediately")
+		os.Exit(130)
+	}()
+}
+
 func cmdUp(file string, noTUI bool) int {
 	be, path, err := loadBackend(file)
 	if err != nil {
@@ -104,6 +123,7 @@ func cmdUp(file string, noTUI bool) int {
 	}
 	ctx, cancel := signalContext()
 	defer cancel()
+	armForceExit(ctx)
 
 	// Whatever happens (including a UI panic), do not leave children behind.
 	defer func() {
@@ -112,12 +132,23 @@ func cmdUp(file string, noTUI bool) int {
 		_ = be.StopAll(stopCtx)
 	}()
 
+	if noTUI {
+		// Subscribe before StartAll: processes that start immediately can
+		// finish "starting" before a subscribe placed after StartAll would
+		// ever see it, and headless has no periodic state poll (unlike the
+		// TUI) to fall back on — stdout is the only feedback, so a missed
+		// event there is gone for good.
+		ch, unsub := be.Subscribe()
+		defer unsub()
+		if err := be.StartAll(ctx); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		return exitCode(runHeadless(ctx, be, ch))
+	}
 	if err := be.StartAll(ctx); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
-	}
-	if noTUI {
-		return exitCode(runHeadless(ctx, be))
 	}
 	return exitCode(runTUI(ctx, be, path)) // Task 10
 }
@@ -133,9 +164,9 @@ func exitCode(err error) int {
 var headlessColors = []string{"36", "32", "33", "35", "34", "31"} // cyan green yellow magenta blue red
 
 // runHeadless prints every log line as "[name] line" until ctx is cancelled.
-func runHeadless(ctx context.Context, be proc.Backend) error {
-	ch, cancel := be.Subscribe()
-	defer cancel()
+// ch must already be subscribed (see cmdUp: before StartAll, so no early
+// events are missed).
+func runHeadless(ctx context.Context, be proc.Backend, ch <-chan proc.Event) error {
 	color := map[string]string{}
 	for i, s := range be.List() {
 		color[s.Name] = headlessColors[i%len(headlessColors)]
