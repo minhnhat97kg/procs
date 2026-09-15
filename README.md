@@ -50,4 +50,4 @@ Headless, for CI or a tmux pane:
 
 Run the test suite with `go test -race ./...`.
 
-Keys: `j/k`/`↑/↓` move · `g/G` top/bottom · `Enter`/`Tab` logs · `Esc` back · `+` maximize · `s` start · `d` stop · `r` restart · `f` follow · `/` filter (list) or search (logs) · `n/N` next/prev match · `?` help · `q`/`Ctrl+C` quit.
+Keys: `j/k`/`↑/↓` move · `g/G` top/bottom · `Enter`/`Tab` logs · `Esc` back · `+` maximize · `s` start · `d` stop (cascades to dependents) · `r` restart (cascades both ways) · `f` follow · `/` filter (list) or search (logs) · `n/N` next/prev match · `?` help · `q`/`Ctrl+C` quit.

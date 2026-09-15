@@ -3,6 +3,7 @@ package proc
 import (
 	"context"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -164,6 +165,266 @@ func TestSubscribeReceivesAndDropsWhenSlow(t *testing.T) {
 	}
 	if n := len(ch2); n != subscriberBuffer {
 		t.Fatalf("buffered events = %d, want %d (buffer full, extras dropped)", n, subscriberBuffer)
+	}
+}
+
+// diamondDeps builds db <- api <- {web, worker}, plus an unrelated cache.
+func dbApiWebWorker() []Config {
+	return []Config{
+		{Name: "db", Cmd: "sleep 100"},
+		{Name: "api", Cmd: "sleep 100", DependsOn: []string{"db"}},
+		{Name: "web", Cmd: "sleep 100", DependsOn: []string{"api"}},
+		{Name: "worker", Cmd: "sleep 100", DependsOn: []string{"api"}},
+		{Name: "cache", Cmd: "sleep 100"},
+	}
+}
+
+func TestStopCascadesToDependents(t *testing.T) {
+	skipOnWindows(t)
+	m, err := New(dbApiWebWorker())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_ = m.StartAll(ctx)
+	waitFor(t, m, "web", Running, 3*time.Second)
+	waitFor(t, m, "worker", Running, 3*time.Second)
+	waitFor(t, m, "cache", Running, 3*time.Second)
+
+	if err := m.Stop("db"); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []string{"db", "api", "web", "worker"} {
+		if s := snap(m, n).State; s != Stopped {
+			t.Fatalf("%s: want Stopped, got %s", n, s)
+		}
+	}
+	if s := snap(m, "cache").State; s != Running {
+		t.Fatalf("cache: want Running, got %s", s)
+	}
+}
+
+func TestStopCascadeOrdersDependentsFirst(t *testing.T) {
+	skipOnWindows(t)
+	m, err := New(dbApiWebWorker())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_ = m.StartAll(ctx)
+	waitFor(t, m, "web", Running, 3*time.Second)
+	waitFor(t, m, "worker", Running, 3*time.Second)
+
+	ch, unsub := m.Subscribe()
+	defer unsub()
+	var mu sync.Mutex
+	var order []string
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		seen := map[string]bool{}
+		for e := range ch {
+			if e.Kind != StateChanged || e.State != Stopped {
+				continue
+			}
+			mu.Lock()
+			if !seen[e.Name] {
+				seen[e.Name] = true
+				order = append(order, e.Name)
+			}
+			complete := len(order) == 4
+			mu.Unlock()
+			if complete {
+				return
+			}
+		}
+	}()
+
+	if err := m.Stop("db"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("did not observe all four stops")
+	}
+
+	pos := map[string]int{}
+	mu.Lock()
+	for i, n := range order {
+		pos[n] = i
+	}
+	mu.Unlock()
+	// dependent before dependency, for every edge in the graph.
+	for _, edge := range [][2]string{{"api", "db"}, {"web", "api"}, {"worker", "api"}} {
+		if pos[edge[0]] >= pos[edge[1]] {
+			t.Fatalf("order %v: %s must stop before %s", order, edge[0], edge[1])
+		}
+	}
+}
+
+func TestStopCascadeDiamond(t *testing.T) {
+	skipOnWindows(t)
+	m, err := New([]Config{
+		{Name: "a", Cmd: "sleep 100"},
+		{Name: "b", Cmd: "sleep 100", DependsOn: []string{"a"}},
+		{Name: "c", Cmd: "sleep 100", DependsOn: []string{"a"}},
+		{Name: "d", Cmd: "sleep 100", DependsOn: []string{"b", "c"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_ = m.StartAll(ctx)
+	waitFor(t, m, "d", Running, 3*time.Second)
+
+	ch, unsub := m.Subscribe()
+	defer unsub()
+	var mu sync.Mutex
+	var order []string
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		seen := map[string]bool{}
+		for e := range ch {
+			if e.Kind != StateChanged || e.State != Stopped {
+				continue
+			}
+			mu.Lock()
+			if !seen[e.Name] {
+				seen[e.Name] = true
+				order = append(order, e.Name)
+			}
+			complete := len(order) == 4
+			mu.Unlock()
+			if complete {
+				return
+			}
+		}
+	}()
+
+	if err := m.Stop("a"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("did not observe all four stops")
+	}
+
+	for _, n := range []string{"a", "b", "c", "d"} {
+		if s := snap(m, n).State; s != Stopped {
+			t.Fatalf("%s: want Stopped, got %s", n, s)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	dPos := -1
+	for i, n := range order {
+		if n == "d" {
+			dPos = i
+		}
+	}
+	for i, n := range order {
+		if (n == "b" || n == "c") && dPos >= i {
+			t.Fatalf("order %v: d must stop before %s", order, n)
+		}
+	}
+}
+
+func TestStopCascadeDefeatsRestartAlways(t *testing.T) {
+	skipOnWindows(t)
+	old := restartBase
+	restartBase = 10 * time.Millisecond
+	t.Cleanup(func() { restartBase = old })
+
+	m, err := New([]Config{
+		{Name: "db", Cmd: "sleep 100"},
+		{Name: "api", Cmd: "sleep 100", DependsOn: []string{"db"}, Restart: RestartAlways},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_ = m.StartAll(ctx)
+	waitFor(t, m, "api", Running, 3*time.Second)
+
+	if err := m.Stop("db"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, m, "api", Stopped, 3*time.Second)
+	time.Sleep(300 * time.Millisecond)
+	if s := snap(m, "api").State; s != Stopped {
+		t.Fatalf("api: restart:always dependent bounced back, got %s", s)
+	}
+}
+
+func TestRestartCascadeBringsSubtreeBack(t *testing.T) {
+	skipOnWindows(t)
+	m, err := New(dbApiWebWorker())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_ = m.StartAll(ctx)
+	waitFor(t, m, "web", Running, 3*time.Second)
+	waitFor(t, m, "worker", Running, 3*time.Second)
+
+	pidsBefore := map[string]int{}
+	for _, n := range []string{"db", "api", "web", "worker"} {
+		pidsBefore[n] = snap(m, n).PID
+	}
+
+	if err := m.Restart("db"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, m, "db", Running, 5*time.Second)
+	waitFor(t, m, "api", Running, 5*time.Second)
+	waitFor(t, m, "web", Running, 5*time.Second)
+	waitFor(t, m, "worker", Running, 5*time.Second)
+
+	// A real cascade must have actually stopped and re-spawned every one of
+	// them, not left the dependents' original process running untouched.
+	for _, n := range []string{"db", "api", "web", "worker"} {
+		if pid := snap(m, n).PID; pid == pidsBefore[n] {
+			t.Fatalf("%s: PID unchanged (%d) — was not actually cascaded", n, pid)
+		}
+	}
+
+	if r := snap(m, "db").Restarts; r != 1 {
+		t.Fatalf("db.Restarts = %d, want 1", r)
+	}
+	for _, n := range []string{"api", "web", "worker"} {
+		if r := snap(m, n).Restarts; r != 0 {
+			t.Fatalf("%s.Restarts = %d, want 0", n, r)
+		}
+	}
+}
+
+func TestStopLeafDoesNotTouchDependencies(t *testing.T) {
+	skipOnWindows(t)
+	m, err := New(dbApiWebWorker())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_ = m.StartAll(ctx)
+	waitFor(t, m, "worker", Running, 3*time.Second)
+
+	if err := m.Stop("worker"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, m, "worker", Stopped, 3*time.Second)
+	for _, n := range []string{"db", "api", "web"} {
+		if s := snap(m, n).State; s != Running {
+			t.Fatalf("%s: want Running, got %s", n, s)
+		}
 	}
 }
 

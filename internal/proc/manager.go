@@ -156,29 +156,127 @@ func (m *Manager) Start(name string) error {
 	return nil
 }
 
-func (m *Manager) Stop(name string) error {
-	p, err := m.get(name)
-	if err != nil {
-		return err
+// depths returns, for every process, the length of its longest chain of
+// dependencies (a process with no depends_on is depth 0), plus the largest
+// depth in the graph. A dependent is always at a strictly greater depth than
+// everything it depends on, so walking depths from max down to 0 visits
+// dependents before what they depend on — the ordering StopAll and the
+// Stop/Restart cascade both need.
+//
+// m.procs is written only in New and never mutated afterwards, so this
+// lock-free read is safe.
+func (m *Manager) depths() (depth map[string]int, maxDepth int) {
+	depth = map[string]int{}
+	var d func(n string) int
+	d = func(n string) int {
+		if v, ok := depth[n]; ok {
+			return v
+		}
+		best := 0
+		for _, dep := range m.procs[n].cfg.DependsOn {
+			if x := d(dep) + 1; x > best {
+				best = x
+			}
+		}
+		depth[n] = best
+		return best
 	}
-	return p.Stop()
+	for _, n := range m.order {
+		if x := d(n); x > maxDepth {
+			maxDepth = x
+		}
+	}
+	return depth, maxDepth
 }
 
+// stopLevels stops every process named in `set` (nil means everyone),
+// deepest dependents first, each depth level in parallel, waiting for a
+// whole level to finish before starting the next. Returns ctx.Err() if the
+// deadline passes.
+func (m *Manager) stopLevels(ctx context.Context, set map[string]bool) error {
+	depth, maxDepth := m.depths()
+	for lvl := maxDepth; lvl >= 0; lvl-- {
+		var wg sync.WaitGroup
+		for _, n := range m.order {
+			if depth[n] != lvl || (set != nil && !set[n]) {
+				continue
+			}
+			wg.Add(1)
+			go func(p *Process) { defer wg.Done(); _ = p.Stop() }(m.procs[n])
+		}
+		done := make(chan struct{})
+		go func() { wg.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
+// dependents returns name plus every process that transitively depends on
+// it — the set that a stop or restart of name must cascade to.
+func (m *Manager) dependents(name string) map[string]bool {
+	set := map[string]bool{name: true}
+	for changed := true; changed; {
+		changed = false
+		for _, n := range m.order {
+			if set[n] {
+				continue
+			}
+			for _, dep := range m.procs[n].cfg.DependsOn {
+				if set[dep] {
+					set[n] = true
+					changed = true
+					break
+				}
+			}
+		}
+	}
+	return set
+}
+
+// Stop stops name and every process that transitively depends on it,
+// deepest dependents first, so nothing is left running against a dependency
+// that just went away. A process nobody depends on behaves exactly as a
+// plain stop. Returns only once every process it stopped is gone.
+func (m *Manager) Stop(name string) error {
+	if _, err := m.get(name); err != nil {
+		return err
+	}
+	return m.stopLevels(context.Background(), m.dependents(name))
+}
+
+// Restart cascade-stops name and its dependents (see Stop), then starts them
+// all back up through Manager.Start, whose dependency waiter puts them back
+// in the right order for free. Only name's own restart counts as a manual
+// restart; the cascaded dependents were stopped and started, not restarted,
+// so their Restarts counters are untouched.
+//
+// If a dependent was already stopped by the user before this call, it comes
+// back up anyway — simpler than tracking who stopped what, and acceptable
+// per the spec.
 func (m *Manager) Restart(name string) error {
 	p, err := m.get(name)
 	if err != nil {
 		return err
 	}
-	if err := p.Stop(); err != nil {
+	set := m.dependents(name)
+	if err := m.stopLevels(context.Background(), set); err != nil {
 		return err
 	}
-	// Deliberately bypasses the dependency wait: this is a manual restart
-	// the user asked for explicitly, and deps are already up (or the user
-	// accepts that risk) — unlike Start, it does not re-wait on Ready.
 	p.mu.Lock()
 	p.restarts++
 	p.mu.Unlock()
-	return p.Start()
+	for _, n := range m.order {
+		if set[n] {
+			if err := m.Start(n); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // StartAll starts every process; dependency waits happen inside Start.
@@ -194,47 +292,7 @@ func (m *Manager) StartAll(ctx context.Context) error {
 // StopAll stops in reverse dependency depth: dependents first, each depth in
 // parallel. Returns ctx.Err() if the deadline passes.
 func (m *Manager) StopAll(ctx context.Context) error {
-	// m.procs is written only in New and never mutated afterwards, so these
-	// lock-free reads (here and in the depth closure below) are safe.
-	depth := map[string]int{}
-	var d func(n string) int
-	d = func(n string) int {
-		if v, ok := depth[n]; ok {
-			return v
-		}
-		best := 0
-		for _, dep := range m.procs[n].cfg.DependsOn {
-			if x := d(dep) + 1; x > best {
-				best = x
-			}
-		}
-		depth[n] = best
-		return best
-	}
-	maxDepth := 0
-	for _, n := range m.order {
-		if x := d(n); x > maxDepth {
-			maxDepth = x
-		}
-	}
-	for lvl := maxDepth; lvl >= 0; lvl-- {
-		var wg sync.WaitGroup
-		for _, n := range m.order {
-			if depth[n] != lvl {
-				continue
-			}
-			wg.Add(1)
-			go func(p *Process) { defer wg.Done(); _ = p.Stop() }(m.procs[n])
-		}
-		done := make(chan struct{})
-		go func() { wg.Wait(); close(done) }()
-		select {
-		case <-done:
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
-	return nil
+	return m.stopLevels(ctx, nil)
 }
 
 func (m *Manager) Subscribe() (<-chan Event, func()) {
