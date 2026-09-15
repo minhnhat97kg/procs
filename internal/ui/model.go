@@ -3,6 +3,7 @@ package ui
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 
@@ -87,7 +88,7 @@ func Run(ctx context.Context, be proc.Backend, configPath string) error {
 	// altscreen/raw mode) is left behind. procs' own signal handling
 	// (cmd/procs/main.go's signalContext) is the single shutdown path.
 	_, err := tea.NewProgram(m, tea.WithAltScreen(), tea.WithContext(ctx), tea.WithoutSignals()).Run()
-	if err == tea.ErrProgramKilled {
+	if errors.Is(err, tea.ErrProgramKilled) {
 		return context.Canceled
 	}
 	return err
