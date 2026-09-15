@@ -27,31 +27,33 @@ type Manager struct {
 	mu        sync.RWMutex
 	procs     map[string]*Process
 	order     []string
-	waiters   map[string]bool   // name -> a dependency waiter for it is already pending; see Start
-	waiterGen map[string]uint64 // name -> rearm generation for its pending waiter; see Start
-	nlive     int               // count of currently-running waiter goroutines; test-only, guarded by mu
+	waiters   map[string]bool   // name -> a dependency waiter for it is already pending; see startOne
+	waiterGen map[string]uint64 // name -> rearm generation for its pending waiter; see startOne
+	nlive     int               // count of currently-running waiter goroutines, guarded by mu; backs the
+	// dedup invariant pendingWaiters() asserts (see TestStartDoesNotStackWaiters) — not read by any
+	// production decision, but not disposable scaffolding either.
 
 	subMu   sync.Mutex
 	subs    map[int]chan Event
 	nextSub int
 
-	closed    chan struct{}  // closed by Close, so parked waiters exit
+	closed    chan struct{}  // closed by Close, so parked waiters exit; also checked by startOne, under mu, to refuse spawning a new one after Close
 	closeOnce sync.Once      // Close may be called more than once; close(closed) may not
 	waitWG    sync.WaitGroup // every waiter goroutine, drained by Close
 
 	// testBeforeWaiterExit, when set, is called by a waiter goroutine (see
-	// Start) right before it decides whether to rearm or actually exit —
+	// startOne) right before it decides whether to rearm or actually exit —
 	// i.e. exactly the otherwise sub-microsecond window
 	// TestStartDuringWaiterExitIsNotSwallowed needs to land a concurrent
 	// Start in deterministically. Nil in production; never touched outside
 	// tests in this package.
 	testBeforeWaiterExit func(name string)
-	// testBeforeRestartStart, when set, is called by Restart right before it
-	// calls m.Start on each member of the cascaded set — the hook
-	// TestRestartToleratesAlreadyStartingMember uses to deterministically
-	// win the race against Restart's own Start call for one member. Nil in
+	// testBeforeSetStart, when set, is called by startSet (Start's and
+	// Restart's shared cascade-up-a-set helper) right before it starts each
+	// member — the hook TestRestartToleratesAlreadyStartingMember uses to
+	// deterministically win a race against that call for one member. Nil in
 	// production.
-	testBeforeRestartStart func(name string)
+	testBeforeSetStart func(name string)
 }
 
 var _ Backend = (*Manager)(nil)
@@ -127,7 +129,7 @@ func (m *Manager) findCycle() []string {
 	return nil
 }
 
-// pendingWaiters returns how many dependency-waiter goroutines (see Start)
+// pendingWaiters returns how many dependency-waiter goroutines (see startOne)
 // are currently alive. Test-only accessor for the dedup guarantee: distinct
 // from len(m.waiters), which counts names, not goroutines, and so could not
 // by itself catch a regression that spawned N waiters for the same name.
@@ -165,11 +167,75 @@ func (m *Manager) Logs(name string) []string {
 	return p.Logs()
 }
 
-// Start clears any previous user-stop latch and spawns the process. If it has
-// dependencies, spawning happens in the background once every dependency's
-// current state reaches Running; a racing Stop() wins over that deferred
-// spawn.
+// Start brings name up along with every process it (transitively) depends on
+// that isn't already up — symmetric with Stop/Restart's downward cascade to
+// dependents, and the same thing `docker compose up <service>` does: press
+// 's' on a leaf whose dependency is down, and the dependency comes up too,
+// not just the leaf silently doing nothing. See startSet/dependencies.
+//
+// This does not apply to the automatic restart path: scheduleRestart's
+// time.AfterFunc calls Process.startIfNotStopped directly, never through
+// the Manager, so a crash-restart only ever affects the one process that
+// crashed — it does not go through Start and does not cascade.
 func (m *Manager) Start(name string) error {
+	if _, err := m.get(name); err != nil {
+		return err
+	}
+	m.startSet(m.dependencies(name))
+	return nil
+}
+
+// startSet clears userStopped for every member of set, then starts each one
+// in ascending dependency depth (dependencies before dependents) via
+// startOne. Shared by Start (set = name's upward dependency closure) and
+// Restart (set = name's downward dependent closure, already stopped by the
+// time this runs).
+func (m *Manager) startSet(set map[string]bool) {
+	// Every member of set may still carry a userStopped latch (Restart just
+	// set one via stopLevels; a member could also have been independently
+	// user-stopped earlier). Clear the whole set up front: a dependent's
+	// waiter (spawned below) reads its *dependency's* userStopped, so
+	// clearing member-by-member interleaved with starting could let a
+	// dependent's waiter sample a not-yet-cleared dependency and strand
+	// itself — the Critical-1 bug. See startOne.
+	for n := range set {
+		if p, err := m.get(n); err == nil {
+			p.mu.Lock()
+			p.userStopped = false
+			p.mu.Unlock()
+		}
+	}
+	depth, maxDepth := m.depths()
+	for lvl := 0; lvl <= maxDepth; lvl++ {
+		for _, n := range m.order {
+			if depth[n] != lvl || !set[n] {
+				continue
+			}
+			if m.testBeforeSetStart != nil {
+				m.testBeforeSetStart(n)
+			}
+			// Errors here are tolerated, not fatal: a scheduled restart
+			// (scheduleRestart's time.AfterFunc, for a restart:always/
+			// on-failure member) can fire between the userStopped-clear
+			// above and this call and beat it to Starting, in which case
+			// startOne(n) (via p.Start()) returns "already Starting" —
+			// that member is already coming back up on its own, which is
+			// fine; aborting the whole loop over it would strand every
+			// member after n in the set, the Critical-1 symptom by another
+			// route.
+			_ = m.startOne(n)
+		}
+	}
+}
+
+// startOne spawns name's own process once its own (immediate) dependencies
+// are Running, deduplicating a concurrent request for the same name. It
+// clears name's own userStopped latch (redundant but harmless when called
+// via startSet, which already cleared the whole set — startOne stays
+// correct as a standalone entry point too, as the tests that call it
+// directly rely on). It does not cascade to name's dependencies itself;
+// startSet does that for the whole set being brought up.
+func (m *Manager) startOne(name string) error {
 	p, err := m.get(name)
 	if err != nil {
 		return err
@@ -182,6 +248,14 @@ func (m *Manager) Start(name string) error {
 		return p.Start()
 	}
 	m.mu.Lock()
+	select {
+	case <-m.closed:
+		// The Manager is shutting down: refuse to spawn a new waiter that
+		// Close's own Wait() may already be past waiting for (see Close).
+		m.mu.Unlock()
+		return nil
+	default:
+	}
 	if m.waiters[name] {
 		// A waiter for name is already pending. It may already be on its way
 		// out — e.g. its dependency was just stopped, waitRunning has
@@ -189,10 +263,10 @@ func (m *Manager) Start(name string) error {
 		// m.waiters — in which case a plain "already pending, do nothing"
 		// would silently swallow this Start (see
 		// TestStartDuringWaiterExitIsNotSwallowed: this is exactly what
-		// Restart does to a down dependency: clear latches, then Start every
-		// member, including the one whose waiter is mid-exit). Bumping the
-		// generation instead means the exiting waiter (which re-checks it
-		// right before deleting itself) rearms and retries instead of
+		// startSet does to a down dependency: clear latches, then start
+		// every member, including the one whose waiter is mid-exit). Bumping
+		// the generation instead means the exiting waiter (which re-checks
+		// it right before deleting itself) rearms and retries instead of
 		// exiting, so this request is never lost.
 		m.waiterGen[name]++
 		m.mu.Unlock()
@@ -201,8 +275,13 @@ func (m *Manager) Start(name string) error {
 	m.waiters[name] = true
 	gen := m.waiterGen[name]
 	m.nlive++
-	m.mu.Unlock()
+	// Add happens inside the same critical section as the closed-check
+	// above and Close's close(m.closed): either this runs first (Close then
+	// sees the pending Add before it Waits) or Close's close-and-unlock runs
+	// first (this then sees m.closed and returns above, never reaching
+	// Add) — never both racing Add against an already-returned Wait.
 	m.waitWG.Add(1)
+	m.mu.Unlock()
 	// A waiter still parks in waitRunning forever if the dependency is never
 	// started, but it is no longer unbounded: m.closed (closed by Close)
 	// unparks it, and m.waitWG lets Close wait for that to actually happen.
@@ -246,13 +325,21 @@ func (m *Manager) Start(name string) error {
 	return nil
 }
 
-// Close shuts the Manager down: every dependency waiter parked in Start
+// Close shuts the Manager down: every dependency waiter parked in startOne
 // (see its comment) is released and Close blocks until they have all
 // actually exited. It does not stop any process itself — call StopAll
 // first. Safe to call more than once (e.g. from more than one deferred
 // shutdown path).
+//
+// close(m.closed) happens under m.mu, the same lock startOne holds across
+// its own closed-check and waitWG.Add — see startOne's comment on why that
+// ordering is what keeps Add from ever racing a Wait that has already
+// returned (classic WaitGroup misuse otherwise: Add and Wait must not run
+// concurrently when the counter could be observed at zero).
 func (m *Manager) Close() {
+	m.mu.Lock()
 	m.closeOnce.Do(func() { close(m.closed) })
+	m.mu.Unlock()
 	m.waitWG.Wait()
 }
 
@@ -315,26 +402,49 @@ func (m *Manager) stopLevels(ctx context.Context, set map[string]bool) error {
 	return nil
 }
 
-// dependents returns name plus every process that transitively depends on
-// it — the set that a stop or restart of name must cascade to.
-func (m *Manager) dependents(name string) map[string]bool {
+// closure computes name plus every process reachable by repeatedly following
+// children(n) from name — dependents and dependencies are the same shape of
+// problem in opposite directions, so they share this one traversal.
+func closure(name string, children func(n string) []string) map[string]bool {
 	set := map[string]bool{name: true}
-	for changed := true; changed; {
-		changed = false
-		for _, n := range m.order {
-			if set[n] {
-				continue
-			}
-			for _, dep := range m.procs[n].cfg.DependsOn {
-				if set[dep] {
-					set[n] = true
-					changed = true
-					break
-				}
+	var visit func(n string)
+	visit = func(n string) {
+		for _, c := range children(n) {
+			if !set[c] {
+				set[c] = true
+				visit(c)
 			}
 		}
 	}
+	visit(name)
 	return set
+}
+
+// reverseDeps returns, for every process, the processes that directly
+// depend on it — the mirror of cfg.DependsOn, computed once per call since
+// dependents() is called from user actions, not a hot loop.
+func (m *Manager) reverseDeps() map[string][]string {
+	rev := map[string][]string{}
+	for _, n := range m.order {
+		for _, d := range m.procs[n].cfg.DependsOn {
+			rev[d] = append(rev[d], n)
+		}
+	}
+	return rev
+}
+
+// dependents returns name plus every process that transitively depends on
+// it — the set that a Stop or Restart of name must cascade down to.
+func (m *Manager) dependents(name string) map[string]bool {
+	rev := m.reverseDeps()
+	return closure(name, func(n string) []string { return rev[n] })
+}
+
+// dependencies returns name plus every process it transitively depends on —
+// the set a Start of name must cascade up to, mirroring dependents' downward
+// direction. Cycle-free by construction: New rejects dependency cycles.
+func (m *Manager) dependencies(name string) map[string]bool {
+	return closure(name, func(n string) []string { return m.procs[n].cfg.DependsOn })
 }
 
 // Stop stops name and every process that transitively depends on it,
@@ -349,10 +459,9 @@ func (m *Manager) Stop(name string) error {
 }
 
 // Restart cascade-stops name and its dependents (see Stop), then starts them
-// all back up through Manager.Start, whose dependency waiter puts them back
-// in the right order for free. Only name's own restart counts as a manual
-// restart; the cascaded dependents were stopped and started, not restarted,
-// so their Restarts counters are untouched.
+// all back up via startSet, in ascending dependency depth. Only name's own
+// restart counts as a manual restart; the cascaded dependents were stopped
+// and started, not restarted, so their Restarts counters are untouched.
 //
 // If a dependent was already stopped by the user before this call, it comes
 // back up anyway — simpler than tracking who stopped what, and acceptable
@@ -370,45 +479,7 @@ func (m *Manager) Restart(name string) error {
 	p.restarts++
 	p.mu.Unlock()
 
-	// Every member of set still carries the userStopped latch stopLevels just
-	// set on it above. m.Start(n) only clears n's own latch, but n's waiter
-	// (when n has dependencies) reads its *dependency's* userStopped — so a
-	// dependent whose waiter samples its dependency before the loop below
-	// reaches that dependency would see waitRunning()==false and strand
-	// itself Stopped forever. Clear the whole set up front so no member can
-	// observe another member's stale latch.
-	for n := range set {
-		if pp, err := m.get(n); err == nil {
-			pp.mu.Lock()
-			pp.userStopped = false
-			pp.mu.Unlock()
-		}
-	}
-
-	// Start in ascending dependency depth, not m.order (config-file order):
-	// a dependent started before its dependency just means its waiter parks
-	// briefly in waitRunning, but starting in dependency order avoids that
-	// wobble entirely and is free to do here since depths() already exists.
-	depth, maxDepth := m.depths()
-	for lvl := 0; lvl <= maxDepth; lvl++ {
-		for _, n := range m.order {
-			if depth[n] != lvl || !set[n] {
-				continue
-			}
-			if m.testBeforeRestartStart != nil {
-				m.testBeforeRestartStart(n)
-			}
-			// Errors here are tolerated, not fatal: a scheduled restart
-			// (scheduleRestart's time.AfterFunc, for a restart:always/
-			// on-failure member) can fire between the userStopped-clear
-			// above and this call and beat it to Starting, in which case
-			// m.Start(n) (via p.Start()) returns "already Starting" — that
-			// member is already coming back up on its own, which is fine;
-			// aborting the whole loop over it would strand every member
-			// after n in the set, the Critical-1 symptom by another route.
-			_ = m.Start(n)
-		}
-	}
+	m.startSet(set)
 	return nil
 }
 

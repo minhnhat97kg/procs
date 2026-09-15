@@ -57,41 +57,14 @@ func TestUnknownNameErrors(t *testing.T) {
 	}
 }
 
-func TestDependsOnWaitsForReady(t *testing.T) {
-	skipOnWindows(t)
-	m, err := New([]Config{
-		{Name: "api", Cmd: "sleep 0.3; sleep 100"},
-		{Name: "web", Cmd: "sleep 100", DependsOn: []string{"api"}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	// Start only web (not api): a manager that ignores depends_on would
-	// transition web to Starting synchronously inside m.Start, so even an
-	// immediate check catches it — no wall clock needed in the pass
-	// direction. (Ready closes the instant a process spawns — Process has
-	// no app-level health check — so timing web's transition against api's
-	// "sleep 0.3" cannot distinguish correct from broken behavior; a static
-	// Pending assertion, sustained over time, can.)
-	if err := m.Start("web"); err != nil {
-		t.Fatal(err)
-	}
-	if s := snap(m, "web").State; s != Pending {
-		t.Fatalf("web must be Pending until api starts, got %s", s)
-	}
-	time.Sleep(100 * time.Millisecond)
-	if s := snap(m, "web").State; s != Pending {
-		t.Fatalf("web must stay Pending indefinitely without api, got %s", s)
-	}
-	if err := m.Start("api"); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, m, "api", Running, 3*time.Second)
-	waitFor(t, m, "web", Running, 3*time.Second)
-	_ = m.StopAll(ctx)
-}
+// TestDependsOnWaitsForReady used to assert that Start("web") alone left web
+// Pending "indefinitely" until api was separately started — that was the
+// old contract, before Start was changed to cascade up to dependencies (see
+// TestStartCascadesToDependencies, which now owns this ground: it asserts
+// the *ordering* depends_on still guarantees — db before api before web —
+// under the new contract, where Start("web") brings api up too instead of
+// leaving it to the caller). Deleted rather than kept around asserting a
+// premise the current design deliberately contradicts.
 
 func TestStopAllStopsEverything(t *testing.T) {
 	skipOnWindows(t)
@@ -488,39 +461,124 @@ func TestDependsOnHonouredOnRestart(t *testing.T) {
 	}
 }
 
-// TestDependentNotStartedWhenDependencyStaysStopped: once db is stopped (and
-// stays stopped), starting api alone must not bring it up — db's Ready()
-// channel is already closed from its first run, so a waiter keyed off that
-// stale channel would spawn api regardless.
-func TestDependentNotStartedWhenDependencyStaysStopped(t *testing.T) {
+// TestStartCascadesToDependencies: Start now brings a process's whole
+// dependency chain up too, not just the process itself — symmetric with
+// Stop/Restart's downward cascade to dependents, and the same thing
+// `docker compose up <service>` does (see Manager.Start's doc comment for
+// the decision). Pressing 's' on "web" while "db" and "api" are both down
+// must bring all three up, honoring depends_on's ordering the whole way:
+// db before api, api before web.
+func TestStartCascadesToDependencies(t *testing.T) {
 	skipOnWindows(t)
-	m, err := New(dbApiWebWorker())
+	m, err := New([]Config{
+		{Name: "db", Cmd: "sleep 100"},
+		{Name: "api", Cmd: "sleep 100", DependsOn: []string{"db"}},
+		{Name: "web", Cmd: "sleep 100", DependsOn: []string{"api"}},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	_ = m.StartAll(ctx)
-	waitFor(t, m, "api", Running, 3*time.Second)
+	defer func() {
+		stopCtx, c := context.WithTimeout(context.Background(), 5*time.Second)
+		defer c()
+		_ = m.StopAll(stopCtx)
+	}()
 
-	if err := m.Stop("db"); err != nil {
+	ch, unsub := m.Subscribe()
+	defer unsub()
+
+	if err := m.Start("web"); err != nil {
+		t.Fatal(err)
+	}
+
+	var dbUp, apiUp, webUp bool
+	deadline := time.After(5 * time.Second)
+	for !dbUp || !apiUp || !webUp {
+		select {
+		case e := <-ch:
+			if e.Kind != StateChanged || e.State != Running {
+				continue
+			}
+			switch e.Name {
+			case "db":
+				dbUp = true
+			case "api":
+				if !dbUp {
+					t.Fatal("api reached Running before db")
+				}
+				apiUp = true
+			case "web":
+				if !apiUp {
+					t.Fatal("web reached Running before api")
+				}
+				webUp = true
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for the whole chain: db=%v api=%v web=%v", dbUp, apiUp, webUp)
+		}
+	}
+}
+
+// TestAutoRestartDoesNotCascade guards the one thing that must NOT change
+// about Start's new cascade-up behavior: scheduleRestart's automatic
+// restart path (time.AfterFunc -> Process.startIfNotStopped) is pure
+// Process-level code that never goes through Manager.Start/startSet, so a
+// crash-restart affects only the one process that crashed — it must not
+// drag a user-stopped dependency back up as a side effect the way a
+// user-driven Start now deliberately does.
+func TestAutoRestartDoesNotCascade(t *testing.T) {
+	skipOnWindows(t)
+	old := restartBase
+	restartBase = 10 * time.Millisecond
+	t.Cleanup(func() { restartBase = old })
+
+	m, err := New([]Config{
+		{Name: "db", Cmd: "sleep 100"},
+		{Name: "dependent", Cmd: "exit 1", DependsOn: []string{"db"}, Restart: RestartOnFailure},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		stopCtx, c := context.WithTimeout(context.Background(), 5*time.Second)
+		defer c()
+		_ = m.StopAll(stopCtx)
+	}()
+
+	if err := m.Start("db"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, m, "db", Running, 3*time.Second)
+	if err := m.Start("dependent"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, m, "dependent", Failed, 3*time.Second)
+
+	// Stop just db (Process.Stop, not Manager.Stop — that cascades down to
+	// dependent too and would stop it, leaving nothing to auto-restart and
+	// defeating the point of this test). This is what "a dependency is
+	// user-stopped" means here: db.userStopped=true, dependent untouched.
+	dbProc, err := m.get("db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dbProc.Stop(); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, m, "db", Stopped, 3*time.Second)
-	waitFor(t, m, "api", Stopped, 3*time.Second)
 
-	if err := m.Start("api"); err != nil {
-		t.Fatal(err)
-	}
-	deadline := time.Now().Add(500 * time.Millisecond)
+	// Let several of dependent's own scheduled restarts actually fire (its
+	// Cmd exits immediately, so each attempt fails again right away) while
+	// asserting db never moves off Stopped throughout.
+	deadline := time.Now().Add(300 * time.Millisecond)
 	for time.Now().Before(deadline) {
-		if s := snap(m, "api").State; s == Running {
-			t.Fatal("api reached Running while db stayed stopped")
+		if s := snap(m, "db").State; s != Stopped {
+			t.Fatalf("db: want Stopped throughout (dependent's auto-restart cascaded to it), got %s", s)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if s := snap(m, "db").State; s != Stopped {
-		t.Fatalf("db: want Stopped, got %s", s)
+	if r := snap(m, "dependent").Restarts; r == 0 {
+		t.Fatal("setup: dependent's auto-restart never fired at all")
 	}
 }
 
@@ -588,11 +646,15 @@ func TestRestartCascadeWideFanOutConfigOrderLast(t *testing.T) {
 
 // TestStartDoesNotStackWaiters guards against a leaked goroutine per
 // keypress: holding 's' (or the UI re-dispatching Start) on a process whose
-// dependency never comes up must not spawn a fresh waiter every call.
+// dependency never comes up must not spawn a fresh waiter every call. "down"
+// has a bad Cwd so it fails to spawn (like TestSpawnErrorIsFailedMinusOne)
+// and, with the default restart:no, stays Failed forever — since Start now
+// cascades up to dependencies too (see TestStartCascadesToDependencies),
+// simply never calling Start on "down" would no longer keep it down.
 func TestStartDoesNotStackWaiters(t *testing.T) {
 	skipOnWindows(t)
 	m, err := New([]Config{
-		{Name: "down", Cmd: "sleep 100"}, // never started
+		{Name: "down", Cmd: "true", Cwd: "/definitely/not/here"}, // spawn fails, stays Failed forever
 		{Name: "dependent", Cmd: "sleep 100", DependsOn: []string{"down"}},
 	})
 	if err != nil {
@@ -619,12 +681,13 @@ func TestStartDoesNotStackWaiters(t *testing.T) {
 }
 
 // TestManagerCloseReleasesWaiters: a waiter parked forever on a dependency
-// that never starts must still exit once the Manager is closed, so nothing
-// outlives the Manager.
+// that never reaches Running must still exit once the Manager is closed, so
+// nothing outlives the Manager. See TestStartDoesNotStackWaiters on why
+// "down" fails to spawn rather than simply never being started.
 func TestManagerCloseReleasesWaiters(t *testing.T) {
 	skipOnWindows(t)
 	m, err := New([]Config{
-		{Name: "down", Cmd: "sleep 100"},
+		{Name: "down", Cmd: "true", Cwd: "/definitely/not/here"},
 		{Name: "dependent", Cmd: "sleep 100", DependsOn: []string{"down"}},
 	})
 	if err != nil {
@@ -662,13 +725,53 @@ func TestManagerCloseIsIdempotent(t *testing.T) {
 	m.Close() // must not panic
 }
 
+// TestStartRacingCloseIsRaceFree targets the WaitGroup misuse directly:
+// Start's waitWG.Add(1) used to happen after releasing m.mu, while Close
+// took no lock at all around close(m.closed)+Wait — so a Start in flight
+// could Add after Wait had already observed a zero counter and returned,
+// which is exactly the pattern sync.WaitGroup's own docs call out as
+// unsafe. Add is now inside the same m.mu critical section Close's
+// close(m.closed) uses, so the two can never interleave that way (see
+// startOne's and Close's comments). A race here shows up as "WARNING: DATA
+// RACE" or a WaitGroup panic under -race, not a normal assertion failure —
+// this test's job is just to create the race window many times over and let
+// -race do the catching.
+func TestStartRacingCloseIsRaceFree(t *testing.T) {
+	skipOnWindows(t)
+	for i := 0; i < 300; i++ {
+		m, err := New([]Config{
+			{Name: "down", Cmd: "sleep 100"},
+			{Name: "dependent", Cmd: "sleep 100", DependsOn: []string{"down"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() { defer wg.Done(); _ = m.Start("dependent") }()
+		go func() { defer wg.Done(); m.Close() }()
+		wg.Wait()
+
+		// Close only releases parked waiters; a round whose Start won the
+		// race before Close cut in can have actually spawned "down" as a
+		// real long-lived subprocess (with its own CPU-sampling goroutine,
+		// reading the package-level sampleInterval var). Leaving that
+		// running would outlive this test and race a later test that
+		// mutates sampleInterval (e.g. TestSamplerStopsAfterExit) — stop
+		// everything before the next round.
+		stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = m.StopAll(stopCtx)
+		cancel()
+	}
+}
+
 // TestRestartToleratesAlreadyStartingMember: a scheduled restart
 // (scheduleRestart's time.AfterFunc) can fire in the gap between Restart's
 // userStopped-clear and its own m.Start call for a depth-0 member, beating
 // it to Starting — m.Start then returns "already Starting" for that member.
 // Restart's start loop must tolerate that and continue on to the rest of
 // the cascaded set, not abort and strand everything after it (the
-// Critical-1 symptom by a third route). testBeforeRestartStart lets the
+// Critical-1 symptom by a third route). testBeforeSetStart lets the
 // test win that race deterministically instead of chasing the same
 // sub-microsecond window TestStartDuringWaiterExitIsNotSwallowed already
 // needed a hook for.
@@ -694,15 +797,18 @@ func TestRestartToleratesAlreadyStartingMember(t *testing.T) {
 	}
 	waitFor(t, m, "w", Running, 3*time.Second)
 
-	// Right before Restart's own start loop calls m.Start("db"), win that
-	// race first: by then db is Stopped (stopLevels already ran), so this
-	// direct Start synchronously transitions it to Starting. Restart's own
-	// subsequent m.Start("db") is guaranteed to see "already Starting".
-	m.testBeforeRestartStart = func(name string) {
+	// Right before startSet's own loop calls startOne("db"), win that race
+	// first: by then db is Stopped (stopLevels already ran), so this direct
+	// call synchronously transitions it to Starting. startSet's own
+	// subsequent startOne("db") is guaranteed to see "already Starting".
+	// (startOne, not Start: Start now cascades up through startSet itself —
+	// see TestStartCascadesToDependencies — so calling Start here would
+	// recurse right back into this hook.)
+	m.testBeforeSetStart = func(name string) {
 		if name != "db" {
 			return
 		}
-		_ = m.Start("db")
+		_ = m.startOne("db")
 	}
 
 	if err := m.Restart("db"); err != nil {
@@ -718,13 +824,22 @@ func TestRestartToleratesAlreadyStartingMember(t *testing.T) {
 // map rather than the userStopped latch: a dependent's waiter is parked
 // waiting on a down dependency; the dependency is stopped (waking the
 // waiter, whose waitRunning now returns false and which starts exiting);
-// before that exit's delete(m.waiters, name) runs, a fresh Start for the
-// same dependent lands and finds m.waiters[name] still true — exactly what
-// Restart does to every member of a cascaded set (Stop the whole set, clear
-// latches, then Start everyone, including whoever's waiter is mid-exit
+// before that exit's delete(m.waiters, name) runs, a fresh start request for
+// the same dependent lands and finds m.waiters[name] still true — exactly
+// what startSet does to every member of a cascaded set (stop the whole set,
+// clear latches, then start everyone, including whoever's waiter is mid-exit
 // because its own dependency was just among those stopped). A plain
-// "already pending, do nothing" dedup silently drops that Start, and
+// "already pending, do nothing" dedup silently drops that request, and
 // nothing is left to ever retry starting the dependent.
+//
+// This drives startOne directly rather than the public, now cascading-up
+// Start (see TestStartCascadesToDependencies): startOne is where the
+// dedup/rearm mechanism actually lives, and driving it directly keeps this
+// test about that mechanism specifically, independent of whatever Start's
+// own cascade does above it (calling Start("w") here would, since w's own
+// dependency is "db", also try to bring db up as a side effect — beside the
+// point of what's being tested, and it would also recurse back into the
+// testBeforeSetStart hook were this test using that one instead).
 //
 // The window this needs to land in — between the waiter deciding to give up
 // and it deleting itself from m.waiters — is a couple of mutex operations
@@ -734,7 +849,7 @@ func TestRestartToleratesAlreadyStartingMember(t *testing.T) {
 // attempts via both sequenced sleeps and racing goroutines reproduced it
 // zero times. So this test uses Manager.testBeforeWaiterExit, a package-
 // private hook that exists solely to pause a waiter goroutine right in that
-// window so the test can deterministically land a Start call inside it,
+// window so the test can deterministically land a start request inside it,
 // rather than relying on chance.
 func TestStartDuringWaiterExitIsNotSwallowed(t *testing.T) {
 	skipOnWindows(t)
@@ -766,8 +881,8 @@ func TestStartDuringWaiterExitIsNotSwallowed(t *testing.T) {
 		<-resume
 	}
 
-	// db starts life stopped; Start("w") parks a waiter on it.
-	if err := m.Start("w"); err != nil {
+	// db starts life stopped; startOne("w") parks a waiter on it.
+	if err := m.startOne("w"); err != nil {
 		t.Fatal(err)
 	}
 	// Stop db (a no-op process-wise, since it was never running, but it
@@ -783,17 +898,27 @@ func TestStartDuringWaiterExitIsNotSwallowed(t *testing.T) {
 	}
 
 	// The waiter is now blocked in the hook, holding no locks, about to
-	// decide whether to rearm or exit — land a fresh Start("w") exactly
-	// here, then let it (and db) proceed, mirroring Restart's own ordering
-	// (Start every member of the cascaded set, db included, right after
-	// this point).
-	if err := m.Start("w"); err != nil {
+	// decide whether to rearm or exit — land a fresh startOne("w") exactly
+	// here. Start db *before* releasing the waiter: releasing it first would
+	// let the rearmed waiter re-enter waitRunning(db) racing this goroutine's
+	// own clearing of db.userStopped — if the waiter's poll won that race it
+	// would (correctly, per its own contract) give up and exit, and w would
+	// never start, for a reason that has nothing to do with the dedup bug
+	// this test exists to catch (measured: ~1/200 at GOMAXPROCS=2 under
+	// -race). Starting db first, then releasing the waiter, removes that
+	// race entirely — the waiter's rearmed retry finds db already on its way
+	// up no matter how the two goroutines interleave — while still driving
+	// the rearm via this startOne("w") landing inside the hook window,
+	// exactly as before. This also mirrors startSet's own ordering: clear
+	// latches for and start every member of the set (db included) *before*
+	// any of it depends on a waiter noticing.
+	if err := m.startOne("w"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.startOne("db"); err != nil {
 		t.Fatal(err)
 	}
 	close(resume)
-	if err := m.Start("db"); err != nil {
-		t.Fatal(err)
-	}
 
 	waitFor(t, m, "w", Running, 5*time.Second)
 }
