@@ -2,6 +2,7 @@ package proc
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -520,6 +521,68 @@ func TestDependentNotStartedWhenDependencyStaysStopped(t *testing.T) {
 	}
 	if s := snap(m, "db").State; s != Stopped {
 		t.Fatalf("db: want Stopped, got %s", s)
+	}
+}
+
+// TestRestartCascadeWideFanOutConfigOrderLast reproduces the stranding bug:
+// Restart cascade-stops the whole set, then starts it back up by walking
+// m.order (config-file order, not dependency order). Every set member still
+// carries the userStopped latch from the cascade stop; each dependent's
+// waiter samples db's userStopped as soon as it is spawned, and with db
+// listed last, most dependents' waiters run before m.Start ever reaches db
+// and clears its latch — they see waitRunning()==false and strand
+// themselves Stopped forever, silently.
+func TestRestartCascadeWideFanOutConfigOrderLast(t *testing.T) {
+	skipOnWindows(t)
+	const n = 40
+	var cfgs []Config
+	for i := 0; i < n; i++ {
+		cfgs = append(cfgs, Config{Name: fmt.Sprintf("w%02d", i), Cmd: "sleep 100", DependsOn: []string{"db"}})
+	}
+	cfgs = append(cfgs, Config{Name: "db", Cmd: "sleep 100"}) // declared last, on purpose
+	m, err := New(cfgs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	defer func() {
+		stopCtx, c := context.WithTimeout(context.Background(), 10*time.Second)
+		defer c()
+		_ = m.StopAll(stopCtx)
+	}()
+
+	if err := m.StartAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, m, "db", Running, 5*time.Second)
+	for i := 0; i < n; i++ {
+		waitFor(t, m, fmt.Sprintf("w%02d", i), Running, 5*time.Second)
+	}
+
+	if err := m.Restart("db"); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		stranded := []string{}
+		if snap(m, "db").State != Running {
+			stranded = append(stranded, "db="+snap(m, "db").State.String())
+		}
+		for i := 0; i < n; i++ {
+			name := fmt.Sprintf("w%02d", i)
+			if snap(m, name).State != Running {
+				stranded = append(stranded, name+"="+snap(m, name).State.String())
+			}
+		}
+		if len(stranded) == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("not all 41 processes back to Running within 10s; stranded=%v", stranded)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }
 

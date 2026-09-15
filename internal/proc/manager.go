@@ -272,8 +272,32 @@ func (m *Manager) Restart(name string) error {
 	p.mu.Lock()
 	p.restarts++
 	p.mu.Unlock()
-	for _, n := range m.order {
-		if set[n] {
+
+	// Every member of set still carries the userStopped latch stopLevels just
+	// set on it above. m.Start(n) only clears n's own latch, but n's waiter
+	// (when n has dependencies) reads its *dependency's* userStopped — so a
+	// dependent whose waiter samples its dependency before the loop below
+	// reaches that dependency would see waitRunning()==false and strand
+	// itself Stopped forever. Clear the whole set up front so no member can
+	// observe another member's stale latch.
+	for n := range set {
+		if pp, err := m.get(n); err == nil {
+			pp.mu.Lock()
+			pp.userStopped = false
+			pp.mu.Unlock()
+		}
+	}
+
+	// Start in ascending dependency depth, not m.order (config-file order):
+	// a dependent started before its dependency just means its waiter parks
+	// briefly in waitRunning, but starting in dependency order avoids that
+	// wobble entirely and is free to do here since depths() already exists.
+	depth, maxDepth := m.depths()
+	for lvl := 0; lvl <= maxDepth; lvl++ {
+		for _, n := range m.order {
+			if depth[n] != lvl || !set[n] {
+				continue
+			}
 			if err := m.Start(n); err != nil {
 				return err
 			}
