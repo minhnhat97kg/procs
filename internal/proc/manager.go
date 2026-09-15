@@ -20,16 +20,22 @@ type Backend interface {
 	StartAll(ctx context.Context) error
 	StopAll(ctx context.Context) error
 	Subscribe() (<-chan Event, func())
+	Close()
 }
 
 type Manager struct {
-	mu    sync.RWMutex
-	procs map[string]*Process
-	order []string
+	mu      sync.RWMutex
+	procs   map[string]*Process
+	order   []string
+	waiters map[string]bool // name -> a dependency waiter for it is already pending; see Start
+	nlive   int             // count of currently-running waiter goroutines; test-only, guarded by mu
 
 	subMu   sync.Mutex
 	subs    map[int]chan Event
 	nextSub int
+
+	closed chan struct{}  // closed by Close, so parked waiters exit
+	waitWG sync.WaitGroup // every waiter goroutine, drained by Close
 }
 
 var _ Backend = (*Manager)(nil)
@@ -37,7 +43,12 @@ var _ Backend = (*Manager)(nil)
 const subscriberBuffer = 256
 
 func New(cfgs []Config) (*Manager, error) {
-	m := &Manager{procs: map[string]*Process{}, subs: map[int]chan Event{}}
+	m := &Manager{
+		procs:   map[string]*Process{},
+		subs:    map[int]chan Event{},
+		waiters: map[string]bool{},
+		closed:  make(chan struct{}),
+	}
 	for _, c := range cfgs {
 		if _, dup := m.procs[c.Name]; dup {
 			return nil, fmt.Errorf("duplicate process %q", c.Name)
@@ -99,6 +110,16 @@ func (m *Manager) findCycle() []string {
 	return nil
 }
 
+// pendingWaiters returns how many dependency-waiter goroutines (see Start)
+// are currently alive. Test-only accessor for the dedup guarantee: distinct
+// from len(m.waiters), which counts names, not goroutines, and so could not
+// by itself catch a regression that spawned N waiters for the same name.
+func (m *Manager) pendingWaiters() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.nlive
+}
+
 func (m *Manager) get(name string) (*Process, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -143,20 +164,51 @@ func (m *Manager) Start(name string) error {
 	if len(deps) == 0 {
 		return p.Start()
 	}
-	// ponytail: waiter parks in waitRunning forever if the dependency is
-	// never started — one goroutine per never-started dep, acceptable
-	// while manager lifetime == program lifetime; give StopAll a
-	// manager-wide cancellation if that changes.
+	m.mu.Lock()
+	if m.waiters[name] {
+		// A waiter for name is already parked waiting on the same deps (e.g.
+		// the user pressed 's' repeatedly while a dependency stayed down):
+		// spawning another would leak one goroutine per keypress for no
+		// benefit, since they'd all do the same thing.
+		m.mu.Unlock()
+		return nil
+	}
+	m.waiters[name] = true
+	m.nlive++
+	m.mu.Unlock()
+	m.waitWG.Add(1)
+	// A waiter still parks in waitRunning forever if the dependency is never
+	// started, but it is no longer unbounded: m.closed (closed by Close)
+	// unparks it, and m.waitWG lets Close wait for that to actually happen.
 	go func() {
+		defer m.waitWG.Done()
+		defer func() {
+			m.mu.Lock()
+			delete(m.waiters, name)
+			m.nlive--
+			m.mu.Unlock()
+		}()
 		for _, d := range deps {
-			dp, _ := m.get(d)
-			if !dp.waitRunning() {
-				return // dependency was stopped by the user; don't drag this one up
+			dp, err := m.get(d)
+			if err != nil {
+				return
+			}
+			if !dp.waitRunning(m.closed) {
+				return // dependency was stopped by the user, or the manager closed
 			}
 		}
 		p.startIfNotStopped()
 	}()
 	return nil
+}
+
+// Close shuts the Manager down: every dependency waiter parked in Start
+// (see its comment) is released and Close blocks until they have all
+// actually exited. It does not stop any process itself — call StopAll
+// first. Close must be called at most once.
+func (m *Manager) Close() {
+	close(m.closed)
+	m.waitWG.Wait()
 }
 
 // depths returns, for every process, the length of its longest chain of

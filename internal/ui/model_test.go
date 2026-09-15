@@ -45,6 +45,7 @@ func (f *fakeBackend) Restart(n string) error                 { f.calls = append
 func (f *fakeBackend) StartAll(context.Context) error         { return nil }
 func (f *fakeBackend) StopAll(context.Context) error          { return nil }
 func (f *fakeBackend) Subscribe() (<-chan proc.Event, func()) { return f.ch, func() {} }
+func (f *fakeBackend) Close()                                 {}
 
 func key(r rune) tea.KeyMsg            { return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}} }
 func special(t tea.KeyType) tea.KeyMsg { return tea.KeyMsg{Type: t} }

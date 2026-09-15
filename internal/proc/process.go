@@ -47,6 +47,7 @@ type Process struct {
 	consecutive int       // restarts since the last run that lasted >= stableAfter
 	runStarted  time.Time // set when a run (manual or automatic) begins Starting
 	userStopped bool
+	runningGen  uint64        // incremented in setState whenever the new state is Running; see waitRunning.
 	done        chan struct{} // closed when the current run's Wait returned
 
 	logs *ring.Buffer
@@ -95,6 +96,9 @@ func (p *Process) setState(s State) {
 	p.mu.Lock()
 	p.state = s
 	p.since = time.Now()
+	if s == Running {
+		p.runningGen++
+	}
 	name := p.cfg.Name
 	p.mu.Unlock()
 	p.emit(Event{Kind: StateChanged, Name: name, State: s})
@@ -422,26 +426,46 @@ func (p *Process) Stop() error {
 	return nil
 }
 
-// waitRunning polls p's state until it reaches Running or is stopped by the
-// user, returning whether it reached Running. A one-shot Ready() latch cannot
-// be used here: after a restart it is already closed, so a dependent waiting
-// on it would spawn before this process actually came back up — depends_on
-// would silently stop meaning anything after the first start. There is no
-// deadline: like the old Ready()-based wait, a dependency that is never
-// started leaves the caller's waiter goroutine parked here forever (see
-// Manager.Start's ponytail comment on why that leak is acceptable).
-func (p *Process) waitRunning() bool {
+// waitRunning waits until p has reached Running (at any point since this
+// call started) or is stopped by the user, returning whether it reached
+// Running. A one-shot Ready() latch cannot be used here: after a restart it
+// is already closed, so a dependent waiting on it would spawn before this
+// process actually came back up — depends_on would silently stop meaning
+// anything after the first start.
+//
+// A level check alone (just comparing p.state to Running on each poll) is
+// also insufficient: a flapping dependency (e.g. restart:always crashing
+// faster than it can be observed) can run for less than the 20ms poll
+// interval, so every single poll can land while it is Pending/Failed/back to
+// Starting again and never once catch it mid-Running — parking the
+// dependent forever even though the dependency did, repeatedly, reach
+// Running. runningGen turns this from a level check into an edge check: it
+// is bumped under p.mu inside setState every time the new state is Running,
+// so comparing against the generation read at entry catches the edge even
+// when the level itself was never observed.
+//
+// There is no deadline: a dependency that is never started leaves the
+// caller's waiter goroutine parked here forever (see Manager.Start's comment
+// on why that leak is bounded by Manager.Close).
+func (p *Process) waitRunning(closed <-chan struct{}) bool {
+	p.mu.Lock()
+	startGen := p.runningGen
+	p.mu.Unlock()
 	for {
 		p.mu.Lock()
-		state, stopped := p.state, p.userStopped
+		state, stopped, gen := p.state, p.userStopped, p.runningGen
 		p.mu.Unlock()
-		if state == Running {
+		if state == Running || gen > startGen {
 			return true
 		}
 		if stopped {
 			return false
 		}
-		time.Sleep(20 * time.Millisecond)
+		select {
+		case <-closed:
+			return false
+		case <-time.After(20 * time.Millisecond):
+		}
 	}
 }
 

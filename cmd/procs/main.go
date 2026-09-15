@@ -125,11 +125,14 @@ func cmdUp(file string, noTUI bool) int {
 	defer cancel()
 	armForceExit(ctx)
 
-	// Whatever happens (including a UI panic), do not leave children behind.
+	// Whatever happens (including a UI panic), do not leave children behind,
+	// and release any parked dependency waiters (see Manager.Start/Close)
+	// before the process exits.
 	defer func() {
 		stopCtx, c := context.WithTimeout(context.Background(), 30*time.Second)
 		defer c()
 		_ = be.StopAll(stopCtx)
+		be.Close()
 	}()
 
 	if noTUI {

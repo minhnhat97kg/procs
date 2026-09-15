@@ -586,6 +586,102 @@ func TestRestartCascadeWideFanOutConfigOrderLast(t *testing.T) {
 	}
 }
 
+// TestWaitRunningSurvivesFlappingDependency reproduces the level-vs-edge bug:
+// waitRunning polled p.state every 20ms, so a dependency whose run is
+// shorter than the poll interval could pass through Running unobserved on
+// every single cycle, parking its dependent forever even though the
+// dependency was, in fact, repeatedly reaching Running.
+func TestWaitRunningSurvivesFlappingDependency(t *testing.T) {
+	skipOnWindows(t)
+	old := restartBase
+	restartBase = 30 * time.Millisecond
+	t.Cleanup(func() { restartBase = old })
+
+	m, err := New([]Config{
+		{Name: "flaky", Cmd: "exit 1", Restart: RestartAlways},
+		{Name: "dependent", Cmd: "sleep 100", DependsOn: []string{"flaky"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	defer func() {
+		stopCtx, c := context.WithTimeout(context.Background(), 5*time.Second)
+		defer c()
+		_ = m.StopAll(stopCtx)
+	}()
+
+	if err := m.StartAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, m, "dependent", Running, 6*time.Second)
+}
+
+// TestStartDoesNotStackWaiters guards against a leaked goroutine per
+// keypress: holding 's' (or the UI re-dispatching Start) on a process whose
+// dependency never comes up must not spawn a fresh waiter every call.
+func TestStartDoesNotStackWaiters(t *testing.T) {
+	skipOnWindows(t)
+	m, err := New([]Config{
+		{Name: "down", Cmd: "sleep 100"}, // never started
+		{Name: "dependent", Cmd: "sleep 100", DependsOn: []string{"down"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		stopCtx, c := context.WithTimeout(context.Background(), 5*time.Second)
+		defer c()
+		_ = m.StopAll(stopCtx)
+		m.Close()
+	})
+
+	for i := 0; i < 20; i++ {
+		if err := m.Start("dependent"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Give any (wrongly) duplicate waiters a moment to actually spawn before
+	// asserting there is only one.
+	time.Sleep(50 * time.Millisecond)
+	if n := m.pendingWaiters(); n != 1 {
+		t.Fatalf("pendingWaiters = %d, want 1", n)
+	}
+}
+
+// TestManagerCloseReleasesWaiters: a waiter parked forever on a dependency
+// that never starts must still exit once the Manager is closed, so nothing
+// outlives the Manager.
+func TestManagerCloseReleasesWaiters(t *testing.T) {
+	skipOnWindows(t)
+	m, err := New([]Config{
+		{Name: "down", Cmd: "sleep 100"},
+		{Name: "dependent", Cmd: "sleep 100", DependsOn: []string{"down"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Start("dependent"); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if n := m.pendingWaiters(); n != 1 {
+		t.Fatalf("pendingWaiters = %d, want 1 before Close", n)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		m.Close()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(1 * time.Second):
+		t.Fatal("Close did not release the parked waiter within 1s")
+	}
+}
+
 func snap(m *Manager, name string) Snapshot {
 	for _, s := range m.List() {
 		if s.Name == name {
