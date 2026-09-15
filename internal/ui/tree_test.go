@@ -54,6 +54,66 @@ func TestTreeShape(t *testing.T) {
 	}
 }
 
+// TestTreeHoistsChildListedBeforeParent: config order lists the child before
+// its parent (web depends on api, but web is declared first). The child must
+// still flatten immediately after its primary parent, not stay stuck at the
+// top — this is the case a naive "single left-to-right scan" implementation
+// would get wrong, unlike TestTreeShape's diamond, whose tree order happens
+// to already equal config order.
+func TestTreeHoistsChildListedBeforeParent(t *testing.T) {
+	procs := []proc.Snapshot{
+		snap("web", "api"),
+		snap("api"),
+		snap("cache"),
+	}
+	visible, prefixes := buildTree(procs)
+
+	var gotOrder, gotPrefixes []string
+	for i, idx := range visible {
+		gotOrder = append(gotOrder, procs[idx].Name)
+		gotPrefixes = append(gotPrefixes, prefixes[i])
+	}
+	wantOrder := []string{"api", "web", "cache"}
+	wantPrefixes := []string{"", "└─ ", ""}
+	if strings.Join(gotOrder, ",") != strings.Join(wantOrder, ",") {
+		t.Fatalf("order = %v, want %v", gotOrder, wantOrder)
+	}
+	for i := range wantPrefixes {
+		if gotPrefixes[i] != wantPrefixes[i] {
+			t.Errorf("prefix[%d] (%s) = %q, want %q", i, gotOrder[i], gotPrefixes[i], wantPrefixes[i])
+		}
+	}
+}
+
+// TestTreeCycleRowsAreNotLost: proc.New rejects dependency cycles at load, so
+// this can't happen via the normal path, but buildTree itself must not
+// silently drop processes if that invariant were ever broken elsewhere. A
+// cycle isolated from every root (a depends on b, b depends on a) has no
+// entry point for the depth-first walk to reach it from, so without the
+// post-walk sweep for unseen indexes, "a" and "b" would vanish from the
+// panel entirely.
+func TestTreeCycleRowsAreNotLost(t *testing.T) {
+	procs := []proc.Snapshot{
+		snap("a", "b"),
+		snap("b", "a"),
+		snap("c"),
+	}
+	visible, _ := buildTree(procs)
+
+	if len(visible) != len(procs) {
+		t.Fatalf("visible = %v (%d rows), want all %d processes present", visible, len(visible), len(procs))
+	}
+	seen := map[string]bool{}
+	for _, idx := range visible {
+		seen[procs[idx].Name] = true
+	}
+	for _, name := range []string{"a", "b", "c"} {
+		if !seen[name] {
+			t.Errorf("%q missing from visible: %v", name, visible)
+		}
+	}
+}
+
 // TestTreeMultiDepNestsUnderFirst: depends_on is a DAG, not a tree. A node
 // with multiple dependencies nests under its first (primary parent) only.
 func TestTreeMultiDepNestsUnderFirst(t *testing.T) {
@@ -156,5 +216,40 @@ func TestTreeRowsFitWidth(t *testing.T) {
 				t.Fatalf("w=%d line %d is %d cells wide: %q", w, i, lw, line)
 			}
 		}
+		// A width assertion alone would also pass for an implementation that
+		// rendered every prefix empty (no tree at all) — confirm the tree is
+		// actually being drawn, at the width with the most room for it.
+		if w == 120 && !strings.Contains(out, "├─") && !strings.Contains(out, "└─") {
+			t.Fatalf("w=%d: no connector found, tree does not appear to be rendered:\n%s", w, out)
+		}
+	}
+}
+
+// TestSelectedNestedRowShowsConnector: view.go renders the selected row with
+// a separate format string (selStyle) from every other row; the tree prefix
+// must appear in both, not just the unselected one.
+func TestSelectedNestedRowShowsConnector(t *testing.T) {
+	m, _ := newModel("db", "api", "web", "worker", "cache")
+	m.procs = diamond()
+	m.rebuildRows()
+
+	// Move the cursor onto "web", a nested (non-root) row: db, api, web is
+	// rows 0, 1, 2 in tree order (see TestTreeShape).
+	m.cursor = 2
+	if sel, ok := m.selected(); !ok || sel.Name != "web" {
+		t.Fatalf("setup: cursor should select web, got %+v ok=%v", sel, ok)
+	}
+	out := m.listPanel(60, 20)
+	found := false
+	for _, line := range strings.Split(out, "\n") {
+		if strings.Contains(line, "web") {
+			found = true
+			if !strings.Contains(line, "├─") {
+				t.Fatalf("selected row for web is missing its connector: %q", line)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("web row not found in rendered panel:\n%s", out)
 	}
 }

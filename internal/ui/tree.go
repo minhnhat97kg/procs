@@ -38,10 +38,18 @@ func buildTree(procs []proc.Snapshot) (visible []int, prefixes []string) {
 		}
 	}
 
-	// seen guards against infinite recursion. Cycles are impossible (proc.New
-	// rejects them at load) and every node has exactly one parent slot here,
-	// so this can never actually trigger — it's a cheap defensive backstop,
-	// not load-bearing logic.
+	// seen tracks which indexes the walk below has placed. Every index
+	// appears in exactly one of roots/children (built above from a single
+	// pass over procs), so the in-loop "if seen[n]" check can never actually
+	// fire while walking a real DAG — but seen is still load-bearing after
+	// the walk: a dependency cycle isolated from every root (impossible
+	// today; proc.New rejects cycles at load, but this is a cheap defensive
+	// backstop against that invariant ever breaking) has no root to walk in
+	// from, so its members are never visited and would otherwise vanish from
+	// the panel silently. The sweep below catches exactly that: anything
+	// still unseen once the walk is done is appended flat, in config order,
+	// so a broken invariant degrades to "shows up out of place" rather than
+	// "disappears".
 	seen := make(map[int]bool, len(procs))
 	var walk func(nodes []int, ancestorPrefix string, topLevel bool)
 	walk = func(nodes []int, ancestorPrefix string, topLevel bool) {
@@ -69,5 +77,11 @@ func buildTree(procs []proc.Snapshot) (visible []int, prefixes []string) {
 		}
 	}
 	walk(roots, "", true)
+	for i := range procs {
+		if !seen[i] {
+			visible = append(visible, i)
+			prefixes = append(prefixes, "")
+		}
+	}
 	return visible, prefixes
 }
