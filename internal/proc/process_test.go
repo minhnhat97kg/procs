@@ -343,52 +343,98 @@ func TestSnapshotCarriesMetricsAndConfig(t *testing.T) {
 	waitState(t, p, Stopped, 3*time.Second)
 }
 
+// TestWaitRunningSurvivesFlappingDependency guards against a level-vs-edge
+// bug: waitRunning must not miss a dependency that reached Running just
+// because no poll happened to land while it was still there. An earlier
+// version of this test drove the flap through a real subprocess
+// (restart:always on an "exit 1" command) via the Manager, but that only
+// fails against the old level-only code 60-70% of the time — the real
+// subprocess's exact timing isn't controllable, so it's genuinely possible
+// for a poll to land on Running by luck. This version drives the flap
+// directly on a bare Process with no subprocess at all: setState(Running)
+// immediately followed by setState(Failed), with nothing between them for a
+// 20ms poll to land on — the Running level is then provably unobservable,
+// so the old level-only check fails this 100% of the time and the
+// generation-edge check (runningGen, bumped by setState whenever it moves to
+// Running) passes it 100% of the time.
+func TestWaitRunningSurvivesFlappingDependency(t *testing.T) {
+	p := newProcess(Config{Name: "flaky"}, func(Event) {})
+	done := make(chan bool, 1)
+	go func() { done <- p.waitRunning(nil) }()
+
+	// Let waitRunning take its first (Pending, not stopped) reading and
+	// settle into its 20ms poll sleep before flapping through Running.
+	time.Sleep(5 * time.Millisecond)
+	p.setState(Running)
+	p.setState(Failed)
+
+	select {
+	case ok := <-done:
+		if !ok {
+			t.Fatal("waitRunning returned false despite the dependency having reached Running")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("waitRunning never returned (missed the flap and is still polling)")
+	}
+}
+
 // TestSamplerStopsAfterExit is the only end-to-end coverage the gopsutil
-// integration gets: it guards both that a running process's CPU/RSS actually
-// get sampled (not just left at their zero value) and that a dead process
+// integration gets: it guards both that a running process's CPU actually
+// gets sampled (not just left at its zero value) and that a dead process
 // never shows a stale reading afterward. The old version used "true", which
 // exits before sample()'s 1s tick ever fires — CPU/RSS were merely never
 // written, not proven zeroed, so the test could not fail even if the zeroing
 // on exit were removed entirely. sampleInterval is shrunk so a real sample
 // tick fires while the (short-lived, on purpose) process is still running.
+//
+// An earlier version of this test ran the busy-wait via a single "python3
+// -c ..." command, reasoning that a shell optimizes a single trailing
+// command into an exec rather than a fork, so cmd.Process.Pid would keep
+// meaning the real workload. That reasoning does not hold for every shell:
+// under plain /bin/sh (dash on this and most Debian-family systems, and
+// shell()'s own fallback whenever $SHELL is unset — e.g. many CI/container
+// environments), a single "sh -c '<command>'" run this way still forks, so
+// gopsutil sampled an idle parent shell, not python3 — and the assertion
+// (CPU != 0 || RSS != 0) passed anyway, vacuously, off the idle shell's own
+// non-zero RSS; CPU was never actually exercised. Burning CPU with a pure
+// POSIX arithmetic loop instead avoids the question entirely: no external
+// command is invoked at all (verified: `pgrep -P` on the shell while this
+// loop runs finds no children), so the burn always happens in run()'s own
+// pid regardless of shell. The assertion below requires non-zero CPU
+// specifically, not CPU-or-RSS, so a regression that only ever samples RSS
+// would still be caught.
 func TestSamplerStopsAfterExit(t *testing.T) {
 	skipOnWindows(t)
-	if _, err := exec.LookPath("python3"); err != nil {
-		t.Skip("python3 not on PATH")
-	}
 	old := sampleInterval
 	sampleInterval = 20 * time.Millisecond
 	t.Cleanup(func() { sampleInterval = old })
 
-	// A tight, CPU-bound busy-wait for ~300ms. Written as a wall-clock check
-	// (not an iteration count) so it burns roughly the same real time
-	// regardless of machine speed. Shells optimize a single trailing command
-	// with no pipeline/backgrounding into an exec, not a fork, so this
-	// process keeps run()'s original pid — gopsutil samples the real
-	// workload, not an idle parent shell (see sample()'s pid caveat).
-	burn := `python3 -c "import time
-t = time.time()
-while time.time() - t < 0.3:
-    pass"`
+	// ~500k iterations of a no-op arithmetic loop: measured at roughly
+	// 300ms-1.7s depending on shell (dash/bash/zsh all measured on this
+	// machine) — long enough for several 20ms sample ticks to land while
+	// Running, short enough to keep the test fast. The loop is time-bounded
+	// by the polling deadline below, not by this count matching any
+	// particular duration.
+	const burn = "i=0; while [ $i -lt 500000 ]; do i=$((i+1)); done"
 	p := newProcess(Config{Name: "burn", Cmd: burn}, func(Event) {})
 	_ = p.Start()
 	waitState(t, p, Running, 3*time.Second)
 
-	deadline := time.Now().Add(2 * time.Second)
-	var sawNonZero bool
+	deadline := time.Now().Add(3 * time.Second)
+	var sawCPU bool
 	for time.Now().Before(deadline) {
 		s := p.Snapshot()
 		if s.State != Running {
 			break
 		}
-		if s.CPU != 0 || s.RSS != 0 {
-			sawNonZero = true
+		if s.CPU != 0 {
+			sawCPU = true
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if !sawNonZero {
-		t.Fatal("CPU/RSS never observed non-zero while the process was running")
+	if !sawCPU {
+		t.Fatal("CPU never observed non-zero while the process was running")
 	}
 
 	waitState(t, p, Stopped, 3*time.Second)
