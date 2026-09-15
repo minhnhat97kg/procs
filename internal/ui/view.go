@@ -154,7 +154,7 @@ const minNameWidth = 6
 
 // metricsSlack is the extra room (beyond the deepest row's fixed budget)
 // required before the whole table turns metrics on — see showMetrics.
-const metricsSlack = 25
+const metricsSlack = 26
 
 // stateAbbrev is the 4-column form shown once metrics are on; "running"
 // abbreviates to "run" (3 chars, %-4s pads it) rather than "runn" so it
@@ -210,6 +210,23 @@ func showMetrics(innerW int, prefixes []string) bool {
 // row's layout is built — listPanel derives the selected row's highlight
 // from this same string (see stripANSI) instead of building it a second
 // time, so the two can never drift apart in width or field order.
+// padCells pads or truncates s to exactly n terminal cells. A %-*.*s verb
+// counts runes, not display width, so a double-width rune (CJK) would render
+// two cells and push every column after it out of alignment.
+func padCells(s string, n int) string {
+	if lipgloss.Width(s) > n {
+		r := []rune(s)
+		for len(r) > 0 && lipgloss.Width(string(r)) > n {
+			r = r[:len(r)-1]
+		}
+		s = string(r)
+	}
+	if pad := n - lipgloss.Width(s); pad > 0 {
+		s += strings.Repeat(" ", pad)
+	}
+	return s
+}
+
 func rowText(p proc.Snapshot, prefix string, innerW int, metrics bool) string {
 	full := p.State.String()
 	icon := stateStyle(full).Render(stateIcon(full))
@@ -234,7 +251,7 @@ func rowText(p proc.Snapshot, prefix string, innerW int, metrics bool) string {
 		name += fmt.Sprintf(" ↻%d", p.Restarts)
 	}
 	n := max(minNameWidth, innerW-lipgloss.Width(prefix)-metricsFixedWidth)
-	nameField := fmt.Sprintf("%-*.*s", n, n, name) // pad and truncate to exactly n
+	nameField := padCells(name, n)
 	stateField := stateStyle(full).Render(fmt.Sprintf("%-4s", stateAbbrev[full]))
 	cpu := formatCPUCompact(p.CPU)
 	mem := formatMBCompact(p.RSS)
