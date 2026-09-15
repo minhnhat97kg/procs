@@ -77,7 +77,16 @@ func New(be proc.Backend, configPath string) model {
 func Run(ctx context.Context, be proc.Backend, configPath string) error {
 	m := New(be, configPath)
 	defer m.unsub()
-	_, err := tea.NewProgram(m, tea.WithAltScreen(), tea.WithContext(ctx)).Run()
+	// WithoutSignals: bubbletea's own SIGINT/SIGTERM handler would otherwise
+	// race procs' signalContext (main.go) for the same signal. If our
+	// ctx-cancel path wins, eventLoop returns via ctx.Done() while
+	// bubbletea's handler is still parked sending InterruptMsg/QuitMsg into
+	// the unbuffered msgs channel, and Program.Run's shutdown() deadlocks
+	// forever in sync.WaitGroup.Wait — Run never returns, cmdUp's deferred
+	// StopAll never fires, and every child process (plus the terminal's
+	// altscreen/raw mode) is left behind. procs' own signal handling
+	// (cmd/procs/main.go's signalContext) is the single shutdown path.
+	_, err := tea.NewProgram(m, tea.WithAltScreen(), tea.WithContext(ctx), tea.WithoutSignals()).Run()
 	if err == tea.ErrProgramKilled {
 		return context.Canceled
 	}
