@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -76,6 +77,20 @@ func TestLoadValidation(t *testing.T) {
 				t.Fatalf("error must be prefixed with path: %v", err)
 			}
 		})
+	}
+}
+
+func TestLoadMissingFileIsPrefixed(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "procs.yaml")
+	_, err := Load(p)
+	if err == nil {
+		t.Fatal("expected error for missing file")
+	}
+	if !strings.HasPrefix(err.Error(), p+": ") {
+		t.Fatalf("error must be prefixed with path: %v", err)
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("error must wrap os.ErrNotExist: %v", err)
 	}
 }
 
