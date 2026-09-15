@@ -89,7 +89,13 @@ func Run(ctx context.Context, be proc.Backend, configPath string) error {
 	// altscreen/raw mode) is left behind. procs' own signal handling
 	// (cmd/procs/main.go's signalContext) is the single shutdown path.
 	_, err := tea.NewProgram(m, tea.WithAltScreen(), tea.WithContext(ctx), tea.WithoutSignals()).Run()
-	if errors.Is(err, tea.ErrProgramKilled) {
+	// ErrProgramKilled also wraps a TUI panic (tea.go's recover path) and any
+	// other eventLoop error, not just an external-context cancellation — and
+	// procs never calls Program.Kill() itself, so ctx being done is the only
+	// legitimate reason to swallow this into a clean exit. Anything else (a
+	// panic, some other internal error) keeps its real error, so cmd/procs's
+	// exitCode still turns it into exit 1, as it should.
+	if errors.Is(err, tea.ErrProgramKilled) && ctx.Err() != nil {
 		return context.Canceled
 	}
 	return err
