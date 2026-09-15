@@ -66,21 +66,28 @@ func TestDependsOnWaitsForReady(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := m.StartAll(ctx); err != nil {
+	// Start only web (not api): a manager that ignores depends_on would
+	// transition web to Starting synchronously inside m.Start, so even an
+	// immediate check catches it — no wall clock needed in the pass
+	// direction. (Ready closes the instant a process spawns — Process has
+	// no app-level health check — so timing web's transition against api's
+	// "sleep 0.3" cannot distinguish correct from broken behavior; a static
+	// Pending assertion, sustained over time, can.)
+	if err := m.Start("web"); err != nil {
+		t.Fatal(err)
+	}
+	if s := snap(m, "web").State; s != Pending {
+		t.Fatalf("web must be Pending until api starts, got %s", s)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if s := snap(m, "web").State; s != Pending {
+		t.Fatalf("web must stay Pending indefinitely without api, got %s", s)
+	}
+	if err := m.Start("api"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, m, "api", Running, 3*time.Second)
 	waitFor(t, m, "web", Running, 3*time.Second)
-	// web's Starting transition must not precede api's Running transition:
-	// the dependency wait (<-dp.Ready()) has to actually gate the spawn.
-	// (Ready closes the instant the process spawns — Process has no
-	// app-level health check — so a wall-clock "web must still be Pending
-	// after N ms" assertion cannot distinguish correct behavior from a
-	// missing dependency wait: both api and web reach Running within
-	// single-digit milliseconds either way.)
-	if apiSince, webSince := snap(m, "api").Since, snap(m, "web").Since; webSince.Before(apiSince) {
-		t.Fatalf("web (since %v) started before api (since %v)", webSince, apiSince)
-	}
 	_ = m.StopAll(ctx)
 }
 
@@ -138,13 +145,26 @@ func TestSubscribeReceivesAndDropsWhenSlow(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("no event")
 	}
-	// a subscriber that never reads must not block emit: fill 300 lines quickly
-	m2, _ := New([]Config{{Name: "spam", Cmd: "seq 1 300"}})
-	_, cancel2 := m2.Subscribe() // never read
+	// a subscriber that never reads must not block emit: prove it directly
+	// by emitting past the buffer and asserting emit itself never blocks.
+	m2, _ := New([]Config{{Name: "b", Cmd: "true"}})
+	ch2, cancel2 := m2.Subscribe() // never read
 	defer cancel2()
-	_ = m2.Start("spam")
-	// if emit blocked on the unread subscriber, "spam" would never reach Stopped
-	waitFor(t, m2, "spam", Stopped, 4*time.Second)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < subscriberBuffer+50; i++ {
+			m2.emit(Event{Kind: LogLine, Name: "b", Line: "x"})
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("emit blocked on a full subscriber")
+	}
+	if n := len(ch2); n != subscriberBuffer {
+		t.Fatalf("buffered events = %d, want %d (buffer full, extras dropped)", n, subscriberBuffer)
+	}
 }
 
 func snap(m *Manager, name string) Snapshot {

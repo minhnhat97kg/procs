@@ -142,6 +142,10 @@ func (m *Manager) Start(name string) error {
 	if len(deps) == 0 {
 		return p.Start()
 	}
+	// ponytail: waiter parks on dp.Ready() forever if the dependency is
+	// never started — one goroutine per never-started dep, acceptable
+	// while manager lifetime == program lifetime; give StopAll a
+	// manager-wide closed channel if that changes.
 	go func() {
 		for _, d := range deps {
 			dp, _ := m.get(d)
@@ -168,6 +172,9 @@ func (m *Manager) Restart(name string) error {
 	if err := p.Stop(); err != nil {
 		return err
 	}
+	// Deliberately bypasses the dependency wait: this is a manual restart
+	// the user asked for explicitly, and deps are already up (or the user
+	// accepts that risk) — unlike Start, it does not re-wait on Ready.
 	p.mu.Lock()
 	p.restarts++
 	p.mu.Unlock()
@@ -187,6 +194,8 @@ func (m *Manager) StartAll(ctx context.Context) error {
 // StopAll stops in reverse dependency depth: dependents first, each depth in
 // parallel. Returns ctx.Err() if the deadline passes.
 func (m *Manager) StopAll(ctx context.Context) error {
+	// m.procs is written only in New and never mutated afterwards, so these
+	// lock-free reads (here and in the depth closure below) are safe.
 	depth := map[string]int{}
 	var d func(n string) int
 	d = func(n string) int {
