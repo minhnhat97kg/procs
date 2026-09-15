@@ -89,13 +89,30 @@ func Run(ctx context.Context, be proc.Backend, configPath string) error {
 	// altscreen/raw mode) is left behind. procs' own signal handling
 	// (cmd/procs/main.go's signalContext) is the single shutdown path.
 	_, err := tea.NewProgram(m, tea.WithAltScreen(), tea.WithContext(ctx), tea.WithoutSignals()).Run()
-	// ErrProgramKilled also wraps a TUI panic (tea.go's recover path) and any
-	// other eventLoop error, not just an external-context cancellation — and
-	// procs never calls Program.Kill() itself, so ctx being done is the only
-	// legitimate reason to swallow this into a clean exit. Anything else (a
-	// panic, some other internal error) keeps its real error, so cmd/procs's
-	// exitCode still turns it into exit 1, as it should.
-	if errors.Is(err, tea.ErrProgramKilled) && ctx.Err() != nil {
+	return runErr(err)
+}
+
+// runErr maps bubbletea's Run error onto procs' convention: a shutdown
+// driven by our own context (cmd/procs's signalContext, cancelled on
+// SIGINT/SIGTERM) is a clean exit; everything else keeps its own error so
+// cmd/procs's exitCode still exits non-zero for it.
+//
+// bubbletea (tea.go's Run, v1.3.10) wraps ErrProgramKilled around three
+// different causes, and only one of them also wraps context.Canceled:
+//   - external-context cancellation wraps the context's own Err(), which is
+//     context.Canceled for a cancel func — what signal.NotifyContext uses;
+//   - a recovered panic wraps ErrProgramPanic instead;
+//   - a generic eventLoop error wraps that original error instead.
+//
+// So checking specifically for context.Canceled (not just "ctx is done",
+// which stays true for the rest of the process's life once a signal lands,
+// including throughout the whole stop_grace drain — long enough for an
+// unrelated panic to race it) is what tells "our context caused this" apart
+// from "something else killed the program and merely happened to wrap the
+// same sentinel". A panic or other internal error must keep its real error,
+// not be silently swallowed into exit 0.
+func runErr(err error) error {
+	if errors.Is(err, tea.ErrProgramKilled) && errors.Is(err, context.Canceled) {
 		return context.Canceled
 	}
 	return err

@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -545,5 +546,47 @@ func TestCtrlCCancelsConfirmQuit(t *testing.T) {
 	}
 	if cmd != nil {
 		t.Fatal("ctrl+c cancelling confirmQuit should not quit")
+	}
+}
+
+// TestRunErrMapping covers the three shapes bubbletea's Run() actually
+// produces around ErrProgramKilled (see runErr's doc comment): only the
+// external-context-cancellation wrap (which carries context.Canceled)
+// collapses to a clean exit. A recovered panic and a generic eventLoop error
+// both keep ErrProgramKilled in their chain too, but must NOT be swallowed.
+func TestRunErrMapping(t *testing.T) {
+	cases := []struct {
+		name string
+		in   error
+		want error
+	}{
+		{
+			name: "external ctx cancellation",
+			in:   fmt.Errorf("%w: %w", tea.ErrProgramKilled, context.Canceled),
+			want: context.Canceled,
+		},
+		{
+			name: "recovered panic",
+			in:   fmt.Errorf("%w: %w", tea.ErrProgramKilled, tea.ErrProgramPanic),
+		},
+		{
+			name: "generic error, unrelated to ErrProgramKilled",
+			in:   errors.New("boom"),
+		},
+		{
+			name: "nil",
+			in:   nil,
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			want := c.want
+			if want == nil {
+				want = c.in // "returned unchanged" cases carry their own input as the expectation
+			}
+			if got := runErr(c.in); got != want {
+				t.Fatalf("runErr(%v) = %v, want %v", c.in, got, want)
+			}
+		})
 	}
 }
