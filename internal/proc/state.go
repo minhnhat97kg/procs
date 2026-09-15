@@ -52,9 +52,11 @@ type Snapshot struct {
 	Since     time.Time // last state change
 	DependsOn []string  // copy of the config's list; UI must not alias config state
 
-	// CPU and RSS are sampled by a background goroutine (see Process.sample)
-	// and read as-is here; both are 0 when not running. CPU is a percentage
-	// of one core, as gopsutil's Process.CPUPercent reports it.
+	// CPU and RSS are sampled by the Manager's sampler (see sampler.go),
+	// which sums every process sharing the tracked process's group (Linux
+	// only — see sampler_other.go), and read as-is here; both are 0 when not
+	// running. CPU is a percentage of one core, as an interval rate — jiffies
+	// consumed since the previous tick, not a since-start average.
 	CPU float64
 	RSS uint64 // bytes
 

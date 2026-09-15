@@ -37,9 +37,9 @@ type Manager struct {
 	subs    map[int]chan Event
 	nextSub int
 
-	closed    chan struct{}  // closed by Close, so parked waiters exit; also checked by startOne, under mu, to refuse spawning a new one after Close
+	closed    chan struct{}  // closed by Close, so parked waiters (and the sampler) exit; also checked by startOne, under mu, to refuse spawning a new one after Close
 	closeOnce sync.Once      // Close may be called more than once; close(closed) may not
-	waitWG    sync.WaitGroup // every waiter goroutine, drained by Close
+	waitWG    sync.WaitGroup // every long-lived goroutine Manager owns — dependency waiters and the sampler — drained by Close
 
 	// testBeforeWaiterExit, when set, is called by a waiter goroutine (see
 	// startOne) right before it decides whether to rearm or actually exit —
@@ -85,6 +85,12 @@ func New(cfgs []Config) (*Manager, error) {
 	if cyc := m.findCycle(); cyc != nil {
 		return nil, fmt.Errorf("dependency cycle: %s", strings.Join(cyc, " -> "))
 	}
+	// The sampler is owned by Manager, not by any one Process: it scans the
+	// whole of /proc once per tick and attributes results to every tracked
+	// process by pgid (see sampler.go). Started here, stopped in Close via
+	// the same closed/waitWG pair every other Manager-owned goroutine uses.
+	m.waitWG.Add(1)
+	go newSampler(m).run()
 	return m, nil
 }
 
