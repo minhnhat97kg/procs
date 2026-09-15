@@ -1,0 +1,372 @@
+// Package ui is the lazygit-style bubbletea front end over proc.Backend.
+package ui
+
+import (
+	"context"
+	"strings"
+	"time"
+
+	"github.com/charmbracelet/bubbles/textinput"
+	"github.com/charmbracelet/bubbles/viewport"
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/nhathuynh/procs/internal/proc"
+)
+
+type panel int
+
+const (
+	panelList panel = iota
+	panelLogs
+)
+
+type (
+	eventMsg proc.Event
+	tickMsg  struct{}
+)
+
+const refreshEvery = 50 * time.Millisecond
+
+type model struct {
+	be         proc.Backend
+	configPath string
+
+	procs   []proc.Snapshot
+	visible []int // indexes into procs that pass the filter
+	cursor  int   // index into visible
+
+	focus    panel
+	maximize bool
+	follow   bool
+	dirty    bool
+
+	logs     viewport.Model
+	logLines []string // current selection's lines, from the backend on refresh
+	selName  string   // process whose logs are loaded
+
+	filter    textinput.Model
+	filtering bool
+	search    textinput.Model
+	searching bool
+	matches   []int
+	matchIdx  int
+
+	showHelp    bool
+	confirmQuit bool
+	w, h        int
+
+	events <-chan proc.Event
+	unsub  func()
+}
+
+func New(be proc.Backend, configPath string) model {
+	f := textinput.New()
+	f.Prompt = "/"
+	s := textinput.New()
+	s.Prompt = "/"
+	ch, unsub := be.Subscribe()
+	return model{
+		be: be, configPath: configPath,
+		follow: true, dirty: true,
+		logs:   viewport.New(0, 0),
+		filter: f, search: s,
+		events: ch, unsub: unsub,
+	}
+}
+
+// Run blocks until the user quits or ctx is cancelled.
+func Run(ctx context.Context, be proc.Backend, configPath string) error {
+	m := New(be, configPath)
+	defer m.unsub()
+	_, err := tea.NewProgram(m, tea.WithAltScreen(), tea.WithContext(ctx)).Run()
+	if err == tea.ErrProgramKilled {
+		return context.Canceled
+	}
+	return err
+}
+
+func (m model) Init() tea.Cmd {
+	return tea.Batch(m.waitEvent(), tick())
+}
+
+func (m model) waitEvent() tea.Cmd {
+	ch := m.events
+	return func() tea.Msg {
+		e, ok := <-ch
+		if !ok {
+			return nil
+		}
+		return eventMsg(e)
+	}
+}
+
+func tick() tea.Cmd { return tea.Tick(refreshEvery, func(time.Time) tea.Msg { return tickMsg{} }) }
+
+func (m model) selected() (proc.Snapshot, bool) {
+	if len(m.visible) == 0 || m.cursor >= len(m.visible) {
+		return proc.Snapshot{}, false
+	}
+	return m.procs[m.visible[m.cursor]], true
+}
+
+func (m model) anyRunning() bool {
+	for _, p := range m.procs {
+		if p.State == proc.Running || p.State == proc.Starting {
+			return true
+		}
+	}
+	return false
+}
+
+// refresh pulls fresh state and logs from the backend (single source of truth).
+func (m *model) refresh() {
+	m.procs = m.be.List()
+	m.applyFilter()
+	if sel, ok := m.selected(); ok {
+		lines := m.be.Logs(sel.Name)
+		if sel.Name != m.selName {
+			m.selName = sel.Name
+			m.matches, m.matchIdx = nil, 0
+			m.follow = true
+		}
+		m.logLines = lines
+		m.logs.SetContent(strings.Join(lines, "\n"))
+		if m.follow {
+			m.logs.GotoBottom()
+		}
+	} else {
+		m.selName, m.logLines = "", nil
+		m.logs.SetContent("")
+	}
+	m.dirty = false
+}
+
+func (m *model) applyFilter() {
+	q := strings.ToLower(m.filter.Value())
+	m.visible = m.visible[:0]
+	for i, p := range m.procs {
+		if q == "" || strings.Contains(strings.ToLower(p.Name), q) {
+			m.visible = append(m.visible, i)
+		}
+	}
+	if m.cursor >= len(m.visible) {
+		m.cursor = max(0, len(m.visible)-1)
+	}
+}
+
+func (m *model) runSearch() {
+	q := strings.ToLower(m.search.Value())
+	m.matches, m.matchIdx = nil, 0
+	if q == "" {
+		return
+	}
+	for i, l := range m.logLines {
+		if strings.Contains(strings.ToLower(l), q) {
+			m.matches = append(m.matches, i)
+		}
+	}
+	m.jumpToMatch()
+}
+
+func (m *model) jumpToMatch() {
+	if len(m.matches) == 0 {
+		return
+	}
+	m.follow = false
+	m.logs.SetYOffset(max(0, m.matches[m.matchIdx]-m.logs.Height/2))
+}
+
+func (m *model) layout() {
+	// Sizes are computed in view.go (Task 9) from w/h; here only the viewport.
+	lw := listWidth(m.w)
+	logW, logH := m.w-lw-4, m.h-3 // borders + footer
+	if m.maximize {
+		logW = m.w - 2
+	}
+	m.logs.Width, m.logs.Height = max(1, logW), max(1, logH)
+}
+
+// listWidth is the left column width: a third of the screen, at least 28.
+func listWidth(w int) int { return max(28, w/3) }
+
+func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.w, m.h = msg.Width, msg.Height
+		m.layout()
+		return m, nil
+
+	case eventMsg:
+		m.dirty = true
+		return m, m.waitEvent()
+
+	case tickMsg:
+		if m.dirty {
+			m.refresh()
+		}
+		return m, tick()
+
+	case tea.KeyMsg:
+		return m.handleKey(msg)
+	}
+	return m, nil
+}
+
+func (m model) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
+	// modal states first
+	switch {
+	case m.confirmQuit:
+		switch k.String() {
+		case "y", "Y", "enter":
+			return m, tea.Quit
+		default:
+			m.confirmQuit = false
+		}
+		return m, nil
+	case m.showHelp:
+		m.showHelp = false
+		return m, nil
+	case m.filtering:
+		return m.updateFilterInput(k)
+	case m.searching:
+		return m.updateSearchInput(k)
+	}
+
+	switch k.String() {
+	case "ctrl+c", "q":
+		if m.anyRunning() {
+			m.confirmQuit = true
+			return m, nil
+		}
+		return m, tea.Quit
+	case "?":
+		m.showHelp = true
+	case "+":
+		m.maximize = !m.maximize
+		m.layout()
+	case "tab":
+		if m.focus == panelList {
+			m.focus = panelLogs
+		} else {
+			m.focus = panelList
+		}
+	case "enter":
+		m.focus = panelLogs
+	case "esc":
+		if m.focus == panelLogs {
+			m.focus = panelList
+		} else if m.filter.Value() != "" {
+			m.filter.SetValue("")
+			m.applyFilter()
+			m.dirty = true
+		}
+	case "s", "d", "r":
+		if sel, ok := m.selected(); ok {
+			var err error
+			switch k.String() {
+			case "s":
+				err = m.be.Start(sel.Name)
+			case "d":
+				err = m.be.Stop(sel.Name)
+			case "r":
+				err = m.be.Restart(sel.Name)
+			}
+			_ = err // surfaced via state change; nothing else to do in v1
+			m.dirty = true
+		}
+	case "f":
+		m.follow = !m.follow
+		if m.follow {
+			m.logs.GotoBottom()
+		}
+	case "/":
+		if m.focus == panelList {
+			m.filtering = true
+			m.filter.Focus()
+		} else {
+			m.searching = true
+			m.search.Focus()
+		}
+	case "n", "N":
+		if len(m.matches) > 0 {
+			if k.String() == "n" {
+				m.matchIdx = (m.matchIdx + 1) % len(m.matches)
+			} else {
+				m.matchIdx = (m.matchIdx - 1 + len(m.matches)) % len(m.matches)
+			}
+			m.jumpToMatch()
+		}
+	default:
+		return m.navigate(k)
+	}
+	return m, nil
+}
+
+func (m model) navigate(k tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if m.focus == panelList {
+		switch k.String() {
+		case "j", "down":
+			if m.cursor < len(m.visible)-1 {
+				m.cursor++
+				m.dirty = true
+			}
+		case "k", "up":
+			if m.cursor > 0 {
+				m.cursor--
+				m.dirty = true
+			}
+		case "g", "home":
+			m.cursor = 0
+			m.dirty = true
+		case "G", "end":
+			m.cursor = max(0, len(m.visible)-1)
+			m.dirty = true
+		}
+		return m, nil
+	}
+	// logs panel: scrolling detaches follow
+	switch k.String() {
+	case "j", "down", "k", "up", "pgup", "pgdown", "g", "G", "home", "end", "ctrl+u", "ctrl+d":
+		m.follow = false
+	}
+	var cmd tea.Cmd
+	m.logs, cmd = m.logs.Update(k)
+	return m, cmd
+}
+
+func (m model) updateFilterInput(k tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch k.String() {
+	case "esc":
+		m.filter.SetValue("")
+		m.filtering = false
+		m.filter.Blur()
+		m.applyFilter()
+		return m, nil
+	case "enter":
+		m.filtering = false
+		m.filter.Blur()
+		return m, nil
+	}
+	var cmd tea.Cmd
+	m.filter, cmd = m.filter.Update(k)
+	m.applyFilter()
+	return m, cmd
+}
+
+func (m model) updateSearchInput(k tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch k.String() {
+	case "esc":
+		m.search.SetValue("")
+		m.searching = false
+		m.search.Blur()
+		m.matches = nil
+		return m, nil
+	case "enter":
+		m.searching = false
+		m.search.Blur()
+		m.runSearch()
+		return m, nil
+	}
+	var cmd tea.Cmd
+	m.search, cmd = m.search.Update(k)
+	return m, cmd
+}

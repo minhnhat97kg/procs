@@ -1,0 +1,200 @@
+package ui
+
+import (
+	"context"
+	"testing"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/nhathuynh/procs/internal/proc"
+)
+
+// fakeBackend records calls; no real processes.
+type fakeBackend struct {
+	procs []proc.Snapshot
+	logs  map[string][]string
+	calls []string
+	ch    chan proc.Event
+}
+
+func newFake(names ...string) *fakeBackend {
+	f := &fakeBackend{logs: map[string][]string{}, ch: make(chan proc.Event, 16)}
+	for _, n := range names {
+		f.procs = append(f.procs, proc.Snapshot{Name: n, State: proc.Running})
+		f.logs[n] = []string{n + " line 1", n + " line 2"}
+	}
+	return f
+}
+func (f *fakeBackend) List() []proc.Snapshot                  { return f.procs }
+func (f *fakeBackend) Logs(n string) []string                 { return f.logs[n] }
+func (f *fakeBackend) Start(n string) error                   { f.calls = append(f.calls, "start:"+n); return nil }
+func (f *fakeBackend) Stop(n string) error                    { f.calls = append(f.calls, "stop:"+n); return nil }
+func (f *fakeBackend) Restart(n string) error                 { f.calls = append(f.calls, "restart:"+n); return nil }
+func (f *fakeBackend) StartAll(context.Context) error         { return nil }
+func (f *fakeBackend) StopAll(context.Context) error          { return nil }
+func (f *fakeBackend) Subscribe() (<-chan proc.Event, func()) { return f.ch, func() {} }
+
+func key(r rune) tea.KeyMsg            { return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}} }
+func special(t tea.KeyType) tea.KeyMsg { return tea.KeyMsg{Type: t} }
+
+func newModel(names ...string) (model, *fakeBackend) {
+	f := newFake(names...)
+	m := New(f, "procs.yaml")
+	m2, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	m = m2.(model)
+	m2, _ = m.Update(tickMsg{}) // first refresh
+	return m2.(model), f
+}
+
+func press(m model, msgs ...tea.Msg) model {
+	for _, msg := range msgs {
+		m2, _ := m.Update(msg)
+		m = m2.(model)
+	}
+	return m
+}
+
+func TestCursorMovesWithJKAndClamps(t *testing.T) {
+	m, _ := newModel("a", "b", "c")
+	m = press(m, key('j'), key('j'), key('j'), key('j'))
+	if m.cursor != 2 {
+		t.Fatalf("cursor %d", m.cursor)
+	}
+	m = press(m, key('k'), special(tea.KeyUp), key('k'), key('k'))
+	if m.cursor != 0 {
+		t.Fatalf("cursor %d", m.cursor)
+	}
+}
+
+func TestEnterTabEscSwitchFocus(t *testing.T) {
+	m, _ := newModel("a")
+	if m.focus != panelList {
+		t.Fatal("initial focus")
+	}
+	m = press(m, special(tea.KeyEnter))
+	if m.focus != panelLogs {
+		t.Fatal("enter -> logs")
+	}
+	m = press(m, special(tea.KeyEsc))
+	if m.focus != panelList {
+		t.Fatal("esc -> list")
+	}
+	m = press(m, special(tea.KeyTab))
+	if m.focus != panelLogs {
+		t.Fatal("tab -> logs")
+	}
+	m = press(m, special(tea.KeyTab))
+	if m.focus != panelList {
+		t.Fatal("tab -> list")
+	}
+}
+
+func TestPlusTogglesMaximize(t *testing.T) {
+	m, _ := newModel("a")
+	m = press(m, key('+'))
+	if !m.maximize {
+		t.Fatal("not maximized")
+	}
+	m = press(m, key('+'))
+	if m.maximize {
+		t.Fatal("not restored")
+	}
+}
+
+func TestActionsTargetSelectedProcess(t *testing.T) {
+	m, f := newModel("a", "b")
+	m = press(m, key('j'), key('s'), key('d'), key('r'))
+	want := []string{"start:b", "stop:b", "restart:b"}
+	if len(f.calls) != 3 || f.calls[0] != want[0] || f.calls[1] != want[1] || f.calls[2] != want[2] {
+		t.Fatalf("calls %v", f.calls)
+	}
+}
+
+func TestFilterNarrowsListAndEscClears(t *testing.T) {
+	m, _ := newModel("api", "web", "apidoc")
+	m = press(m, key('/'))
+	if !m.filtering {
+		t.Fatal("not filtering")
+	}
+	m = press(m, key('a'), key('p'))
+	if len(m.visible) != 2 {
+		t.Fatalf("visible %v", m.visible)
+	}
+	m = press(m, special(tea.KeyEnter)) // keep filter, leave input
+	if m.filtering || len(m.visible) != 2 {
+		t.Fatalf("enter should keep filter: filtering=%v visible=%v", m.filtering, m.visible)
+	}
+	m = press(m, special(tea.KeyEsc))
+	if len(m.visible) != 3 {
+		t.Fatalf("esc should clear filter: %v", m.visible)
+	}
+}
+
+func TestSearchInLogsFindsMatches(t *testing.T) {
+	m, f := newModel("a")
+	f.logs["a"] = []string{"foo", "bar", "foo again"}
+	m = press(m, eventMsg(proc.Event{Kind: proc.LogLine, Name: "a"}), tickMsg{}, special(tea.KeyEnter), key('/'), key('f'), key('o'), key('o'), special(tea.KeyEnter))
+	if len(m.matches) != 2 || m.matches[0] != 0 || m.matches[1] != 2 {
+		t.Fatalf("matches %v", m.matches)
+	}
+	m = press(m, key('n'))
+	if m.matchIdx != 1 {
+		t.Fatalf("n -> %d", m.matchIdx)
+	}
+	m = press(m, key('N'))
+	if m.matchIdx != 0 {
+		t.Fatalf("N -> %d", m.matchIdx)
+	}
+}
+
+func TestQuitAsksWhenRunningThenQuits(t *testing.T) {
+	m, _ := newModel("a") // Running
+	m2, cmd := m.Update(key('q'))
+	m = m2.(model)
+	if !m.confirmQuit || cmd != nil {
+		t.Fatal("should ask for confirmation")
+	}
+	m2, cmd = m.Update(key('y'))
+	if cmd == nil {
+		t.Fatal("y should quit")
+	}
+	if msg := cmd(); msg == nil {
+		t.Fatal("expected tea.Quit")
+	}
+	_ = m2
+}
+
+func TestQuitImmediateWhenNothingRunning(t *testing.T) {
+	f := newFake("a")
+	f.procs[0].State = proc.Stopped
+	m := New(f, "procs.yaml")
+	m = press(m, tea.WindowSizeMsg{Width: 80, Height: 24}, tickMsg{})
+	_, cmd := m.Update(key('q'))
+	if cmd == nil {
+		t.Fatal("should quit without confirmation")
+	}
+}
+
+func TestEventMarksDirtyAndTickRefreshes(t *testing.T) {
+	m, f := newModel("a")
+	f.procs[0].State = proc.Failed
+	m = press(m, eventMsg(proc.Event{Kind: proc.StateChanged, Name: "a"}))
+	if m.procs[0].State != proc.Failed {
+		// dirty only; refresh happens on tick
+		m = press(m, tickMsg{})
+	}
+	if m.procs[0].State != proc.Failed {
+		t.Fatal("state not refreshed after event+tick")
+	}
+}
+
+func TestHelpToggle(t *testing.T) {
+	m, _ := newModel("a")
+	m = press(m, key('?'))
+	if !m.showHelp {
+		t.Fatal("help not shown")
+	}
+	m = press(m, key('?'))
+	if m.showHelp {
+		t.Fatal("help not hidden")
+	}
+}
