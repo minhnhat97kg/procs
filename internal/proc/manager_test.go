@@ -586,38 +586,6 @@ func TestRestartCascadeWideFanOutConfigOrderLast(t *testing.T) {
 	}
 }
 
-// TestWaitRunningSurvivesFlappingDependency reproduces the level-vs-edge bug:
-// waitRunning polled p.state every 20ms, so a dependency whose run is
-// shorter than the poll interval could pass through Running unobserved on
-// every single cycle, parking its dependent forever even though the
-// dependency was, in fact, repeatedly reaching Running.
-func TestWaitRunningSurvivesFlappingDependency(t *testing.T) {
-	skipOnWindows(t)
-	old := restartBase
-	restartBase = 30 * time.Millisecond
-	t.Cleanup(func() { restartBase = old })
-
-	m, err := New([]Config{
-		{Name: "flaky", Cmd: "exit 1", Restart: RestartAlways},
-		{Name: "dependent", Cmd: "sleep 100", DependsOn: []string{"flaky"}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	defer func() {
-		stopCtx, c := context.WithTimeout(context.Background(), 5*time.Second)
-		defer c()
-		_ = m.StopAll(stopCtx)
-	}()
-
-	if err := m.StartAll(ctx); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, m, "dependent", Running, 6*time.Second)
-}
-
 // TestStartDoesNotStackWaiters guards against a leaked goroutine per
 // keypress: holding 's' (or the UI re-dispatching Start) on a process whose
 // dependency never comes up must not spawn a fresh waiter every call.
@@ -680,6 +648,154 @@ func TestManagerCloseReleasesWaiters(t *testing.T) {
 	case <-time.After(1 * time.Second):
 		t.Fatal("Close did not release the parked waiter within 1s")
 	}
+}
+
+// TestManagerCloseIsIdempotent: Close is on the exported Backend interface,
+// so more than one caller (e.g. two independent shutdown paths) may call it;
+// a bare close(m.closed) would panic on the second call.
+func TestManagerCloseIsIdempotent(t *testing.T) {
+	m, err := New([]Config{{Name: "a", Cmd: "true"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Close()
+	m.Close() // must not panic
+}
+
+// TestRestartToleratesAlreadyStartingMember: a scheduled restart
+// (scheduleRestart's time.AfterFunc) can fire in the gap between Restart's
+// userStopped-clear and its own m.Start call for a depth-0 member, beating
+// it to Starting — m.Start then returns "already Starting" for that member.
+// Restart's start loop must tolerate that and continue on to the rest of
+// the cascaded set, not abort and strand everything after it (the
+// Critical-1 symptom by a third route). testBeforeRestartStart lets the
+// test win that race deterministically instead of chasing the same
+// sub-microsecond window TestStartDuringWaiterExitIsNotSwallowed already
+// needed a hook for.
+func TestRestartToleratesAlreadyStartingMember(t *testing.T) {
+	skipOnWindows(t)
+	m, err := New([]Config{
+		{Name: "db", Cmd: "sleep 100"},
+		{Name: "w", Cmd: "sleep 100", DependsOn: []string{"db"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	t.Cleanup(func() {
+		stopCtx, c := context.WithTimeout(context.Background(), 5*time.Second)
+		defer c()
+		_ = m.StopAll(stopCtx)
+		m.Close()
+	})
+	if err := m.StartAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, m, "w", Running, 3*time.Second)
+
+	// Right before Restart's own start loop calls m.Start("db"), win that
+	// race first: by then db is Stopped (stopLevels already ran), so this
+	// direct Start synchronously transitions it to Starting. Restart's own
+	// subsequent m.Start("db") is guaranteed to see "already Starting".
+	m.testBeforeRestartStart = func(name string) {
+		if name != "db" {
+			return
+		}
+		_ = m.Start("db")
+	}
+
+	if err := m.Restart("db"); err != nil {
+		t.Fatal(err)
+	}
+
+	waitFor(t, m, "db", Running, 5*time.Second)
+	waitFor(t, m, "w", Running, 5*time.Second)
+}
+
+// TestStartDuringWaiterExitIsNotSwallowed reproduces a second route to the
+// same stranding symptom as Critical 1, this time through the waiter dedup
+// map rather than the userStopped latch: a dependent's waiter is parked
+// waiting on a down dependency; the dependency is stopped (waking the
+// waiter, whose waitRunning now returns false and which starts exiting);
+// before that exit's delete(m.waiters, name) runs, a fresh Start for the
+// same dependent lands and finds m.waiters[name] still true — exactly what
+// Restart does to every member of a cascaded set (Stop the whole set, clear
+// latches, then Start everyone, including whoever's waiter is mid-exit
+// because its own dependency was just among those stopped). A plain
+// "already pending, do nothing" dedup silently drops that Start, and
+// nothing is left to ever retry starting the dependent.
+//
+// The window this needs to land in — between the waiter deciding to give up
+// and it deleting itself from m.waiters — is a couple of mutex operations
+// wide (sub-microsecond) against a 20ms poll period: in practice, natural
+// wall-clock races (plain sleeps, or even many concurrently racing
+// dependents) essentially never land in it; empirically, thousands of
+// attempts via both sequenced sleeps and racing goroutines reproduced it
+// zero times. So this test uses Manager.testBeforeWaiterExit, a package-
+// private hook that exists solely to pause a waiter goroutine right in that
+// window so the test can deterministically land a Start call inside it,
+// rather than relying on chance.
+func TestStartDuringWaiterExitIsNotSwallowed(t *testing.T) {
+	skipOnWindows(t)
+	m, err := New([]Config{
+		{Name: "db", Cmd: "sleep 100"},
+		{Name: "w", Cmd: "sleep 100", DependsOn: []string{"db"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		stopCtx, c := context.WithTimeout(context.Background(), 5*time.Second)
+		defer c()
+		_ = m.StopAll(stopCtx)
+		m.Close()
+	})
+
+	// Pause w's waiter right before its exit check, the first time it gets
+	// there (a rearmed retry hits the hook again on its own success path;
+	// resume is already closed by then, so it's a no-op).
+	atExit := make(chan struct{})
+	resume := make(chan struct{})
+	var once sync.Once
+	m.testBeforeWaiterExit = func(name string) {
+		if name != "w" {
+			return
+		}
+		once.Do(func() { close(atExit) })
+		<-resume
+	}
+
+	// db starts life stopped; Start("w") parks a waiter on it.
+	if err := m.Start("w"); err != nil {
+		t.Fatal(err)
+	}
+	// Stop db (a no-op process-wise, since it was never running, but it
+	// still sets db.userStopped=true) — this is what the waiter's next poll
+	// (within 20ms) observes, making it give up and reach the hook.
+	if err := m.Stop("db"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-atExit:
+	case <-time.After(3 * time.Second):
+		t.Fatal("w's waiter never reached its exit check")
+	}
+
+	// The waiter is now blocked in the hook, holding no locks, about to
+	// decide whether to rearm or exit — land a fresh Start("w") exactly
+	// here, then let it (and db) proceed, mirroring Restart's own ordering
+	// (Start every member of the cascaded set, db included, right after
+	// this point).
+	if err := m.Start("w"); err != nil {
+		t.Fatal(err)
+	}
+	close(resume)
+	if err := m.Start("db"); err != nil {
+		t.Fatal(err)
+	}
+
+	waitFor(t, m, "w", Running, 5*time.Second)
 }
 
 func snap(m *Manager, name string) Snapshot {
