@@ -1,0 +1,152 @@
+package proc
+
+import (
+	"runtime"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+)
+
+func skipOnWindows(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses sh and process groups")
+	}
+}
+
+// waitState polls until the process reaches want or the timeout passes.
+func waitState(t *testing.T, p *Process, want State, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if p.Snapshot().State == want {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("%s: want %s, got %s", p.cfg.Name, want, p.Snapshot().State)
+}
+
+func pgidAlive(pgid int) bool {
+	// signal 0 = existence check on the whole group
+	return syscall.Kill(-pgid, 0) == nil
+}
+
+func TestStartRunsAndCapturesOutput(t *testing.T) {
+	skipOnWindows(t)
+	p := newProcess(Config{Name: "echo", Cmd: "echo hello; echo world"}, func(Event) {})
+	if err := p.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waitState(t, p, Stopped, 3*time.Second)
+	got := strings.Join(p.Logs(), "|")
+	if !strings.Contains(got, "hello") || !strings.Contains(got, "world") {
+		t.Fatalf("logs: %q", got)
+	}
+	if p.Snapshot().Exit != 0 {
+		t.Fatalf("exit %d", p.Snapshot().Exit)
+	}
+}
+
+func TestNonZeroExitIsFailed(t *testing.T) {
+	skipOnWindows(t)
+	p := newProcess(Config{Name: "fail", Cmd: "exit 3"}, func(Event) {})
+	_ = p.Start()
+	waitState(t, p, Failed, 3*time.Second)
+	if p.Snapshot().Exit != 3 {
+		t.Fatalf("exit %d", p.Snapshot().Exit)
+	}
+}
+
+func TestSpawnErrorIsFailedMinusOne(t *testing.T) {
+	skipOnWindows(t)
+	p := newProcess(Config{Name: "bad", Cmd: "true", Cwd: "/definitely/not/here"}, func(Event) {})
+	_ = p.Start()
+	waitState(t, p, Failed, 3*time.Second)
+	if p.Snapshot().Exit != -1 {
+		t.Fatalf("exit %d", p.Snapshot().Exit)
+	}
+	if len(p.Logs()) == 0 {
+		t.Fatal("spawn error not written to logs")
+	}
+}
+
+func TestStopKillsProcessGroup(t *testing.T) {
+	skipOnWindows(t)
+	// a background child in the same group must die with the parent
+	p := newProcess(Config{Name: "grp", Cmd: "sleep 100 & sleep 100"}, func(Event) {})
+	_ = p.Start()
+	waitState(t, p, Running, 3*time.Second)
+	pgid := p.pgid()
+	if !pgidAlive(pgid) {
+		t.Fatal("group not alive before stop")
+	}
+	if err := p.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	waitState(t, p, Stopped, 3*time.Second)
+	deadline := time.Now().Add(2 * time.Second)
+	for pgidAlive(pgid) && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if pgidAlive(pgid) {
+		t.Fatalf("orphans left in pgid %d", pgid)
+	}
+}
+
+func TestStopForceKillsAfterGrace(t *testing.T) {
+	skipOnWindows(t)
+	p := newProcess(Config{Name: "stubborn", Cmd: "trap '' TERM; sleep 100", StopGrace: 200 * time.Millisecond}, func(Event) {})
+	_ = p.Start()
+	waitState(t, p, Running, 3*time.Second)
+	start := time.Now()
+	if err := p.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("stop took %v; SIGKILL fallback missing", d)
+	}
+	if s := p.Snapshot().State; s != Stopped {
+		t.Fatalf("state after user stop: %s", s)
+	}
+}
+
+func TestReadyClosesOnRunning(t *testing.T) {
+	skipOnWindows(t)
+	p := newProcess(Config{Name: "r", Cmd: "sleep 100"}, func(Event) {})
+	_ = p.Start()
+	select {
+	case <-p.Ready():
+	case <-time.After(3 * time.Second):
+		t.Fatal("Ready never closed")
+	}
+	_ = p.Stop()
+}
+
+func TestEmitsStateAndLogEvents(t *testing.T) {
+	skipOnWindows(t)
+	var mu sync.Mutex
+	var got []Event
+	p := newProcess(Config{Name: "ev", Cmd: "echo hi"}, func(e Event) {
+		mu.Lock()
+		got = append(got, e)
+		mu.Unlock()
+	})
+	_ = p.Start()
+	waitState(t, p, Stopped, 3*time.Second)
+	mu.Lock()
+	defer mu.Unlock()
+	var states, lines int
+	for _, e := range got {
+		switch e.Kind {
+		case StateChanged:
+			states++
+		case LogLine:
+			lines++
+		}
+	}
+	if states < 3 || lines < 1 { // Starting, Running, Stopped + "hi"
+		t.Fatalf("states=%d lines=%d events=%v", states, lines, got)
+	}
+}
