@@ -31,14 +31,6 @@ const (
 type (
 	eventMsg proc.Event
 	tickMsg  struct{}
-	// actionDoneMsg is a no-op marker returned once a backend Start/Stop/
-	// Restart call (dispatched as a tea.Cmd so it can't block Update)
-	// finishes. Its effect reaches the UI through the normal event
-	// stream + tick refresh, same as if the user had triggered it some other
-	// way, so there is nothing to carry in the message itself; errors are
-	// swallowed here the same way the old synchronous call site swallowed
-	// them (surfaced as a state change, not a UI error surface).
-	actionDoneMsg struct{}
 )
 
 const refreshEvery = 50 * time.Millisecond
@@ -463,7 +455,7 @@ func (m model) dispatchAction(key, name string) tea.Cmd {
 			err = be.Restart(name)
 		}
 		_ = err // surfaced via state change; nothing else to do in v1
-		return actionDoneMsg{}
+		return nil
 	}
 }
 
