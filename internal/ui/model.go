@@ -137,12 +137,25 @@ func (m *model) refresh() {
 		m.selName, m.logLines = "", nil
 		m.logs.SetContent("")
 	}
+	if m.search.Value() != "" {
+		// logLines shifted (ring buffer eviction, new lines) since the last
+		// search: matches are indexes into the old logLines, so they must be
+		// recomputed. Keep the cursor's relative position if it is still a
+		// valid index into the new matches, else runSearch's own reset to 0
+		// stands.
+		prevIdx := m.matchIdx
+		m.runSearch()
+		if prevIdx < len(m.matches) {
+			m.matchIdx = prevIdx
+			m.jumpToMatch()
+		}
+	}
 	m.dirty = false
 }
 
 func (m *model) applyFilter() {
 	q := strings.ToLower(m.filter.Value())
-	m.visible = m.visible[:0]
+	m.visible = nil
 	for i, p := range m.procs {
 		if q == "" || strings.Contains(strings.ToLower(p.Name), q) {
 			m.visible = append(m.visible, i)
@@ -212,6 +225,18 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m model) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
+	// ctrl+c always quits (with confirmation if something is running),
+	// overriding any modal input state — it is never a character a textinput
+	// needs, unlike "q" or "esc" which filtering/searching must see first.
+	if k.Type == tea.KeyCtrlC {
+		m.filtering, m.searching, m.showHelp = false, false, false
+		if m.anyRunning() {
+			m.confirmQuit = true
+			return m, nil
+		}
+		return m, tea.Quit
+	}
+
 	// modal states first
 	switch {
 	case m.confirmQuit:
@@ -232,7 +257,7 @@ func (m model) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 
 	switch k.String() {
-	case "ctrl+c", "q":
+	case "q":
 		if m.anyRunning() {
 			m.confirmQuit = true
 			return m, nil
@@ -260,6 +285,9 @@ func (m model) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.dirty = true
 		}
 	case "s", "d", "r":
+		if m.focus != panelList {
+			return m.navigate(k)
+		}
 		if sel, ok := m.selected(); ok {
 			var err error
 			switch k.String() {

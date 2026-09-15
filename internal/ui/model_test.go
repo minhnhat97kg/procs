@@ -24,8 +24,17 @@ func newFake(names ...string) *fakeBackend {
 	}
 	return f
 }
-func (f *fakeBackend) List() []proc.Snapshot                  { return f.procs }
-func (f *fakeBackend) Logs(n string) []string                 { return f.logs[n] }
+
+// List and Logs return copies, matching proc.Manager's real contract
+// (Manager.List builds a fresh slice; ring.Buffer.Lines returns a copy) —
+// callers must not observe a later mutation of f.procs/f.logs through a
+// slice handed out earlier.
+func (f *fakeBackend) List() []proc.Snapshot {
+	return append([]proc.Snapshot(nil), f.procs...)
+}
+func (f *fakeBackend) Logs(n string) []string {
+	return append([]string(nil), f.logs[n]...)
+}
 func (f *fakeBackend) Start(n string) error                   { f.calls = append(f.calls, "start:"+n); return nil }
 func (f *fakeBackend) Stop(n string) error                    { f.calls = append(f.calls, "stop:"+n); return nil }
 func (f *fakeBackend) Restart(n string) error                 { f.calls = append(f.calls, "restart:"+n); return nil }
@@ -157,8 +166,12 @@ func TestQuitAsksWhenRunningThenQuits(t *testing.T) {
 	if cmd == nil {
 		t.Fatal("y should quit")
 	}
-	if msg := cmd(); msg == nil {
+	msg := cmd()
+	if msg == nil {
 		t.Fatal("expected tea.Quit")
+	}
+	if _, ok := msg.(tea.QuitMsg); !ok {
+		t.Fatalf("expected tea.QuitMsg, got %#v", msg)
 	}
 	_ = m2
 }
@@ -168,9 +181,17 @@ func TestQuitImmediateWhenNothingRunning(t *testing.T) {
 	f.procs[0].State = proc.Stopped
 	m := New(f, "procs.yaml")
 	m = press(m, tea.WindowSizeMsg{Width: 80, Height: 24}, tickMsg{})
-	_, cmd := m.Update(key('q'))
+	m2, cmd := m.Update(key('q'))
 	if cmd == nil {
 		t.Fatal("should quit without confirmation")
+	}
+	if mm := m2.(model); mm.confirmQuit {
+		t.Fatal("confirmQuit should stay false when nothing is running")
+	}
+	if msg := cmd(); msg == nil {
+		t.Fatal("expected tea.Quit")
+	} else if _, ok := msg.(tea.QuitMsg); !ok {
+		t.Fatalf("expected tea.QuitMsg, got %#v", msg)
 	}
 }
 
@@ -196,5 +217,130 @@ func TestHelpToggle(t *testing.T) {
 	m = press(m, key('?'))
 	if m.showHelp {
 		t.Fatal("help not hidden")
+	}
+}
+
+func TestEventDoesNotRefreshUntilTick(t *testing.T) {
+	m, f := newModel("a") // Running
+	f.procs[0].State = proc.Failed
+	m2, _ := m.Update(eventMsg(proc.Event{Kind: proc.StateChanged, Name: "a"}))
+	m = m2.(model)
+	if !m.dirty {
+		t.Fatal("event should mark dirty")
+	}
+	if m.procs[0].State != proc.Running {
+		t.Fatalf("event alone should not refresh: state %v", m.procs[0].State)
+	}
+	m = press(m, tickMsg{})
+	if m.dirty {
+		t.Fatal("tick should clear dirty")
+	}
+	if m.procs[0].State != proc.Failed {
+		t.Fatalf("tick should refresh: state %v", m.procs[0].State)
+	}
+}
+
+func TestCtrlCQuitsFromEveryMode(t *testing.T) {
+	ctrlC := special(tea.KeyCtrlC)
+
+	stoppedModel := func() model {
+		f := newFake("a")
+		f.procs[0].State = proc.Stopped
+		m := New(f, "procs.yaml")
+		return press(m, tea.WindowSizeMsg{Width: 80, Height: 24}, tickMsg{})
+	}
+	quits := func(t *testing.T, m model) {
+		t.Helper()
+		m2, cmd := m.Update(ctrlC)
+		if cmd == nil {
+			t.Fatal("ctrl+c should quit")
+		}
+		if _, ok := cmd().(tea.QuitMsg); !ok {
+			t.Fatal("expected tea.QuitMsg")
+		}
+		_ = m2
+	}
+
+	t.Run("filtering", func(t *testing.T) {
+		m := press(stoppedModel(), key('/'))
+		if !m.filtering {
+			t.Fatal("setup: not filtering")
+		}
+		quits(t, m)
+	})
+
+	t.Run("searching", func(t *testing.T) {
+		m := press(stoppedModel(), special(tea.KeyEnter), key('/'))
+		if !m.searching {
+			t.Fatal("setup: not searching")
+		}
+		quits(t, m)
+	})
+
+	t.Run("help", func(t *testing.T) {
+		m := press(stoppedModel(), key('?'))
+		if !m.showHelp {
+			t.Fatal("setup: help not shown")
+		}
+		quits(t, m)
+	})
+
+	t.Run("running asks for confirmation", func(t *testing.T) {
+		m, _ := newModel("a") // Running
+		m = press(m, key('?'))
+		m2, cmd := m.Update(ctrlC)
+		if cmd != nil {
+			t.Fatal("should ask for confirmation, not quit immediately")
+		}
+		mm := m2.(model)
+		if !mm.confirmQuit {
+			t.Fatal("confirmQuit should be set")
+		}
+		if mm.showHelp {
+			t.Fatal("help should be cleared when asking to confirm")
+		}
+	})
+}
+
+func TestFollowToggle(t *testing.T) {
+	m, _ := newModel("a")
+	initial := m.follow
+	m = press(m, key('f'))
+	if m.follow == initial {
+		t.Fatalf("follow did not flip: still %v", m.follow)
+	}
+	m = press(m, key('f'))
+	if m.follow != initial {
+		t.Fatalf("follow did not flip back: %v", m.follow)
+	}
+}
+
+func TestActionKeysIgnoredWhenLogsFocused(t *testing.T) {
+	m, f := newModel("a")
+	m = press(m, special(tea.KeyEnter)) // focus logs
+	if m.focus != panelLogs {
+		t.Fatal("setup: not focused on logs")
+	}
+	m = press(m, key('d'))
+	for _, c := range f.calls {
+		if c == "stop:a" {
+			t.Fatalf("stop should not fire while logs panel is focused: calls %v", f.calls)
+		}
+	}
+}
+
+func TestSearchMatchesResyncOnRefresh(t *testing.T) {
+	m, f := newModel("a")
+	f.logs["a"] = []string{"foo", "bar", "foo again"}
+	m = press(m, eventMsg(proc.Event{Kind: proc.LogLine, Name: "a"}), tickMsg{}, special(tea.KeyEnter), key('/'), key('f'), key('o'), key('o'), special(tea.KeyEnter))
+	if len(m.matches) != 2 || m.matches[0] != 0 || m.matches[1] != 2 {
+		t.Fatalf("setup matches %v", m.matches)
+	}
+	// Simulate the ring buffer evicting the oldest line ("foo" at index 0):
+	// every remaining index shifts down by one, and "foo" itself is gone.
+	f.logs["a"] = []string{"bar", "foo again", "baz"}
+	m = press(m, eventMsg(proc.Event{Kind: proc.LogLine, Name: "a"}), tickMsg{})
+	if len(m.matches) != 1 || m.matches[0] != 1 {
+		t.Fatalf("matches not resynced to new logLines: %v", m.matches)
 	}
 }
