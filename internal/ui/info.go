@@ -95,14 +95,22 @@ func formatPID(p proc.Snapshot) string {
 	return strconv.Itoa(p.PID)
 }
 
+// mbValue converts RSS bytes to a display value and its unit letter,
+// switching from M to G above 1024MB. Shared by formatMB (Info view) and
+// formatMBCompact (list view) so the two never drift on the GB cutoff.
+func mbValue(rss uint64) (float64, string) {
+	mb := float64(rss) / (1024 * 1024)
+	if mb >= 1024 {
+		return mb / 1024, "G"
+	}
+	return mb, "M"
+}
+
 // formatMB renders RSS with one decimal place (an integer MB truncates
 // anything under 1 MiB to a misleading "0 MB"), switching to GB above 1024MB.
 func formatMB(rss uint64) string {
-	mb := float64(rss) / (1024 * 1024)
-	if mb >= 1024 {
-		return fmt.Sprintf("%.1f GB", mb/1024)
-	}
-	return fmt.Sprintf("%.1f MB", mb)
+	v, u := mbValue(rss)
+	return fmt.Sprintf("%.1f %sB", v, u)
 }
 
 // formatUptime is blank for anything but a currently-running process — a

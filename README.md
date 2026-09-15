@@ -27,18 +27,25 @@ go build -o procs ./cmd/procs
 ./procs -f examples/demo.yaml
 ```
 
-`examples/demo.yaml` exercises everything visible in one screen:
+`examples/demo.yaml` exercises everything visible in one screen (captured at a
+120-column terminal; CPU/memory columns appear once the pane is wide enough
+for the deepest row, and drop back to the plain state word below that — see
+`worker`'s tree row for the width the columns need):
 
 ```
-● db             running          # roots have no depends_on
-└─ ● api            running       # nests under its first dependency
-   ├─ ● web            running    # colours survive: every process gets a PTY
-   └─ ● worker         running +1 # "+1" = one more dependency besides the visible parent
-● cache          running
-✘ flaky          failed ↻2        # restart: on-failure, backoff 1s 2s 4s… capped at 30s
-● stubborn       running          # press d: it ignores SIGTERM, SIGKILL lands after stop_grace
-○ once           stopped          # ran once, exited 0
+● db                 run   0.0%   3.1M  # roots have no depends_on
+└─ ● api             run   0.0%   3.1M  # nests under its first dependency
+   ├─ ● web          run   0.0%   3.1M  # colours survive: every process gets a PTY
+   └─ ● worker       run   0.0%   3.1M  # 2nd dependency (db) doesn't get its own edge; see Info (i) for the full list
+● cache              run   0.0%   3.0M
+✘ flaky ↻1           fail  0.0%   0.0M  # restart: on-failure, backoff 1s 2s 4s… capped at 30s
+● stubborn           run   0.0%   3.2M  # press d: it ignores SIGTERM, SIGKILL lands after stop_grace
+○ once               stop  0.0%   0.0M  # ran once, exited 0
 ```
+
+(CPU/RSS are sampled from the process procs itself spawned — for a shell
+one-liner like these that's the `sh -c` wrapper, so it reads near zero here;
+a real `go run`/`pnpm dev` command reads the same way.)
 
 Things worth trying: `d` on `stubborn` (watch it take 3s, then die), `r` on `flaky`, `Enter` then `/` to search a log, `/` on the list to filter, `+` to maximize, `q` to quit — every child dies with it.
 

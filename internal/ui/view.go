@@ -2,11 +2,21 @@ package ui
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/nhathuynh/procs/internal/proc"
 )
+
+// ansiSGR matches the SGR escape sequences lipgloss styles emit (color,
+// bold, reverse, reset — everything used in this package). stripANSI lets
+// the selected row be built from the exact same styled string as every
+// other row (see listPanel): strip its color, then apply the highlight —
+// one row-building path instead of two format strings that can drift.
+var ansiSGR = regexp.MustCompile("\x1b\\[[0-9;]*m")
+
+func stripANSI(s string) string { return ansiSGR.ReplaceAllString(s, "") }
 
 // minTwoColWidth is the narrowest total width that can fit the two-column
 // layout: listWidth pins the left column at a 28-column floor regardless of
@@ -133,6 +143,104 @@ func (m model) statusPanel(w, h int) string {
 	return frame("Status", c, w, h, false)
 }
 
+// metricsFixedWidth is every column the metrics row spends besides the name:
+// icon(1) + " "(1) + " "(1) + state(4) + " "(1) + cpu(5) + " "(1) + mem(6).
+const metricsFixedWidth = 20
+
+// minNameWidth is the flexible name column's floor: below this, truncation
+// makes it unreadable, and a "no room" table degrades by dropping metrics
+// entirely (see showMetrics) rather than shrinking the name further.
+const minNameWidth = 6
+
+// metricsSlack is the extra room (beyond the deepest row's fixed budget)
+// required before the whole table turns metrics on — see showMetrics.
+const metricsSlack = 25
+
+// stateAbbrev is the 4-column form shown once metrics are on; "running"
+// abbreviates to "run" (3 chars, %-4s pads it) rather than "runn" so it
+// reads at a glance.
+var stateAbbrev = map[string]string{
+	"pending":  "pend",
+	"starting": "strt",
+	"running":  "run",
+	"stopping": "stpg",
+	"stopped":  "stop",
+	"failed":   "fail",
+}
+
+// formatCPUCompact is the list view's fixed 5-column CPU field, clamped
+// rather than widened for a pathological >=100% reading.
+func formatCPUCompact(cpu float64) string {
+	if cpu >= 100 {
+		cpu = 99.9
+	}
+	return fmt.Sprintf("%4.1f%%", cpu)
+}
+
+// formatMBCompact is the list view's fixed 6-column memory field, sharing
+// mbValue (info.go) with formatMB so the two never drift on the GB cutoff.
+func formatMBCompact(rss uint64) string {
+	v, u := mbValue(rss)
+	return fmt.Sprintf("%5.1f%s", v, u)
+}
+
+// maxPrefixWidth is the widest tree-connector prefix among rows, i.e. how
+// deep the tree currently visible actually goes.
+func maxPrefixWidth(prefixes []string) int {
+	widest := 0
+	for _, p := range prefixes {
+		if w := lipgloss.Width(p); w > widest {
+			widest = w
+		}
+	}
+	return widest
+}
+
+// showMetrics decides, once per render, whether the whole table shows the
+// CPU/memory columns — on for every row or none: a ragged column (some rows
+// with metrics, some without, because only they had room) is worse than no
+// column at all. Based on the deepest visible row, since every row's fixed
+// budget is measured from the pane edge inward regardless of its own depth.
+func showMetrics(innerW int, prefixes []string) bool {
+	return innerW >= maxPrefixWidth(prefixes)+metricsSlack
+}
+
+// rowText renders one process row, prefix included, fully styled (state
+// colour on the icon and state text, as today). It is the single place a
+// row's layout is built — listPanel derives the selected row's highlight
+// from this same string (see stripANSI) instead of building it a second
+// time, so the two can never drift apart in width or field order.
+func rowText(p proc.Snapshot, prefix string, innerW int, metrics bool) string {
+	full := p.State.String()
+	icon := stateStyle(full).Render(stateIcon(full))
+
+	if !metrics {
+		// Unchanged from before metrics existed: today's look, byte for byte.
+		extra := ""
+		if p.Restarts > 0 {
+			extra = fmt.Sprintf(" ↻%d", p.Restarts)
+		}
+		if len(p.DependsOn) > 1 {
+			extra += fmt.Sprintf(" +%d deps", len(p.DependsOn)-1)
+		}
+		return prefix + fmt.Sprintf("%s %-14s %s%s", icon, p.Name, stateStyle(full).Render(full), dimStyle.Render(extra))
+	}
+
+	// Metrics on: no room left for "+N deps" (Info already lists the full
+	// dependency set), but ↻n is short enough to keep — folded into the name
+	// field so it shares the same truncation as the name itself.
+	name := p.Name
+	if p.Restarts > 0 {
+		name += fmt.Sprintf(" ↻%d", p.Restarts)
+	}
+	n := max(minNameWidth, innerW-lipgloss.Width(prefix)-metricsFixedWidth)
+	nameField := fmt.Sprintf("%-*.*s", n, n, name) // pad and truncate to exactly n
+	stateField := stateStyle(full).Render(fmt.Sprintf("%-4s", stateAbbrev[full]))
+	cpu := formatCPUCompact(p.CPU)
+	mem := formatMBCompact(p.RSS)
+	return prefix + fmt.Sprintf("%s %s %s %s %s", icon, nameField, stateField, cpu, mem)
+}
+
 func (m model) listPanel(w, h int) string {
 	showFilter := m.filtering || m.filter.Value() != ""
 	// Reserve the blank line + filter row (mirrors frame()'s own innerH so
@@ -143,24 +251,19 @@ func (m model) listPanel(w, h int) string {
 	if showFilter {
 		maxRows -= 2
 	}
+	innerW := max(1, w-2) // mirrors frame()'s own innerW (see frame()) so the fit check matches what actually gets rendered into
+	metrics := showMetrics(innerW, m.prefixes)
+
 	var b strings.Builder
 	for i, idx := range m.visible {
 		if i >= maxRows {
 			break
 		}
 		p := m.procs[idx]
-		s := p.State.String()
 		prefix := m.prefixes[i]
-		extra := ""
-		if p.Restarts > 0 {
-			extra = fmt.Sprintf(" ↻%d", p.Restarts)
-		}
-		if len(p.DependsOn) > 1 {
-			extra += fmt.Sprintf(" +%d deps", len(p.DependsOn)-1)
-		}
-		line := prefix + fmt.Sprintf("%s %-14s %s%s", stateStyle(s).Render(stateIcon(s)), p.Name, stateStyle(s).Render(s), dimStyle.Render(extra))
+		line := rowText(p, prefix, innerW, metrics)
 		if i == m.cursor && m.focus == panelList {
-			line = selStyle.Render(prefix + fmt.Sprintf("%s %-14s %s%s", stateIcon(s), p.Name, s, extra))
+			line = selStyle.Render(stripANSI(line))
 		}
 		b.WriteString(line + "\n")
 	}
