@@ -13,6 +13,13 @@ import (
 	"github.com/nhathuynh/procs/internal/ring"
 )
 
+// drainTimeout bounds how long run() waits for the pty-reader goroutine to
+// finish after cmd.Wait() returns. Normally the reader ends on its own once
+// the last slave fd closes, but an escaped descendant (e.g. a double-forked
+// grandchild that survived the process-group kill) can keep the slave open
+// forever; after drainTimeout we close the master ourselves to unblock it.
+const drainTimeout = time.Second
+
 type Process struct {
 	cfg Config
 
@@ -23,8 +30,6 @@ type Process struct {
 	exit        int
 	restarts    int
 	userStopped bool
-	cmd         *exec.Cmd
-	pty         *os.File
 	done        chan struct{} // closed when the current run's Wait returned
 	ready       chan struct{} // closed the first time we reach Running
 	readyOnce   sync.Once
@@ -119,9 +124,15 @@ func (p *Process) run(done chan struct{}) {
 		return
 	}
 	p.mu.Lock()
-	p.cmd, p.pty, p.pid = cmd, f, cmd.Process.Pid
+	p.pid = cmd.Process.Pid
+	stopped := p.userStopped
 	p.mu.Unlock()
-	p.setState(Running)
+	// A Stop() that arrived while we were still Starting must not be
+	// overwritten by an announcement of Running (and Ready must not close):
+	// the user already asked for this run to end.
+	if !stopped {
+		p.setState(Running)
+	}
 
 	copied := make(chan struct{})
 	go func() {
@@ -137,8 +148,28 @@ func (p *Process) run(done chan struct{}) {
 	}()
 
 	werr := cmd.Wait()
-	<-copied
-	_ = f.Close()
+	// Best-effort: give the reader goroutine a bounded window to drain
+	// whatever output is already sitting in the pty. In the normal case
+	// (no escaped descendants) it finishes almost immediately here, since
+	// our process was the only slave holder and its exit delivers EOF.
+	//
+	// An escaped descendant (e.g. a double-forked/setsid grandchild that
+	// survived the process-group kill) can keep the slave held open
+	// indefinitely; closing our master fd does NOT interrupt an
+	// already-blocked Read on it in that case (verified: neither Close nor
+	// SetReadDeadline unblocks a read that is already parked waiting on an
+	// escaped holder — this is a genuine kernel/runtime limitation, not
+	// something we can paper over from here). So we must not wait for
+	// <-copied unboundedly, or even after Close(): run() (and therefore
+	// Stop()/Wait(), which key off `done`) has to return regardless. The
+	// reader goroutine is left to exit on its own whenever the pty
+	// actually closes (i.e. once the escaped descendant dies); it only
+	// touches p.logs/p.emit, both safe for a stray goroutine to still call.
+	select {
+	case <-copied:
+	case <-time.After(drainTimeout):
+	}
+	_ = f.Close() // release our reference; best-effort, not a synchronization point
 
 	code := 0
 	if werr != nil {
@@ -150,7 +181,7 @@ func (p *Process) run(done chan struct{}) {
 	}
 	p.mu.Lock()
 	p.exit = code
-	stopped := p.userStopped
+	stopped = p.userStopped
 	p.mu.Unlock()
 
 	switch {
@@ -171,7 +202,9 @@ func (p *Process) pgid() int {
 	}
 	pgid, err := syscall.Getpgid(p.pid)
 	if err != nil {
-		return p.pid // group == pid after setsid
+		// Most likely already reaped: p.pid may since have been recycled by
+		// the OS, so it must not be treated as a signalable group anymore.
+		return 0
 	}
 	return pgid
 }
@@ -184,11 +217,20 @@ func (p *Process) Stop() error {
 		p.mu.Unlock()
 		return nil
 	}
+	// The eligibility check and the Stopping transition happen under the
+	// same lock acquisition (unlike every other transition, which goes
+	// through setState after releasing p.mu): otherwise run() could race in
+	// between the check and the write and land a terminal state (Failed)
+	// that setState(Stopping) would then stomp, stranding state in
+	// Stopping forever with no goroutine left to move it.
 	p.userStopped = true
+	p.state = Stopping
+	p.since = time.Now()
+	name := p.cfg.Name
 	done := p.done
 	p.mu.Unlock()
+	p.emit(Event{Kind: StateChanged, Name: name, State: Stopping})
 
-	p.setState(Stopping)
 	// Stop may race Start: wait (briefly) until run() has recorded the pid,
 	// otherwise there is nothing to signal and <-done would block forever.
 	pgid := p.pgid()

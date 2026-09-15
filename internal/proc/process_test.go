@@ -1,6 +1,7 @@
 package proc
 
 import (
+	"os/exec"
 	"runtime"
 	"strings"
 	"sync"
@@ -148,5 +149,51 @@ func TestEmitsStateAndLogEvents(t *testing.T) {
 	}
 	if states < 3 || lines < 1 { // Starting, Running, Stopped + "hi"
 		t.Fatalf("states=%d lines=%d events=%v", states, lines, got)
+	}
+}
+
+func TestStopDuringStartingReachesTerminalState(t *testing.T) {
+	skipOnWindows(t)
+	p := newProcess(Config{Name: "race", Cmd: "sleep 100"}, func(Event) {})
+	_ = p.Start()
+	// No waitState here: Stop is called while state may still be Starting,
+	// to exercise the Starting/Stop race directly.
+	done := make(chan error, 1)
+	go func() { done <- p.Stop() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Stop did not return within 3s")
+	}
+	waitState(t, p, Stopped, 3*time.Second)
+	if s := p.Snapshot().State; s == Stopping {
+		t.Fatalf("state stranded in Stopping")
+	}
+}
+
+func TestStopReturnsWhenDescendantHoldsPty(t *testing.T) {
+	skipOnWindows(t)
+	if _, err := exec.LookPath("setsid"); err != nil {
+		t.Skip("setsid not on PATH")
+	}
+	t.Cleanup(func() { _ = exec.Command("pkill", "-f", "sleep 987").Run() })
+
+	p := newProcess(Config{Name: "escape", Cmd: "setsid sleep 987 & sleep 100", StopGrace: 200 * time.Millisecond}, func(Event) {})
+	_ = p.Start()
+	waitState(t, p, Running, 3*time.Second)
+
+	start := time.Now()
+	done := make(chan error, 1)
+	go func() { done <- p.Stop() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(p.cfg.StopGrace + drainTimeout + time.Second):
+		t.Fatalf("Stop did not return within grace+drain+1s (elapsed %v)", time.Since(start))
 	}
 }
