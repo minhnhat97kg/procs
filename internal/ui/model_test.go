@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -384,6 +385,34 @@ func TestFollowPreservedOnSelectionChangeWithLingeringSearch(t *testing.T) {
 	m = press(m, special(tea.KeyEsc), key('j'), tickMsg{})
 	if !m.follow {
 		t.Fatal("follow should be true again after selecting a different process")
+	}
+}
+
+func TestViewDoesNotPanic(t *testing.T) {
+	m, _ := newModel("a", "b")
+	for _, msg := range []tea.Msg{key('?'), key('?'), key('+'), special(tea.KeyEnter), key('q')} {
+		if v := m.View(); v == "" {
+			t.Fatal("empty view")
+		}
+		m = press(m, msg)
+	}
+	_ = m.View()
+}
+
+func TestViewRendersPanelsAndFooter(t *testing.T) {
+	m, _ := newModel("api", "web", "worker")
+	v := m.View()
+	for _, want := range []string{"api", "web", "worker", "Status", "Processes", "Logs: api", "?"} {
+		if !strings.Contains(v, want) {
+			t.Fatalf("View() missing %q\n---\n%s", want, v)
+		}
+	}
+
+	m.maximize = true
+	m.focus = panelLogs
+	v = m.View()
+	if strings.Contains(v, "Processes") {
+		t.Fatalf("maximized logs view should not contain Processes title\n---\n%s", v)
 	}
 }
 

@@ -1,3 +1,168 @@
 package ui
 
-func (m model) View() string { return "" }
+import (
+	"fmt"
+	"strings"
+
+	"github.com/charmbracelet/lipgloss"
+	"github.com/nhathuynh/procs/internal/proc"
+)
+
+func (m model) View() string {
+	if m.w == 0 || m.h == 0 {
+		return ""
+	}
+	if m.showHelp {
+		return m.helpView()
+	}
+	footer := m.footer()
+	bodyH := m.h - 1 // footer line
+
+	var body string
+	switch {
+	case m.maximize && m.focus == panelLogs:
+		body = m.logsPanel(m.w, bodyH)
+	case m.maximize:
+		body = m.listPanel(m.w, bodyH)
+	default:
+		lw := listWidth(m.w)
+		statusH := 4 // 2 lines + border
+		left := lipgloss.JoinVertical(lipgloss.Left,
+			m.statusPanel(lw, statusH),
+			m.listPanel(lw, bodyH-statusH),
+		)
+		body = lipgloss.JoinHorizontal(lipgloss.Top, left, m.logsPanel(m.w-lw, bodyH))
+	}
+	out := lipgloss.JoinVertical(lipgloss.Left, body, footer)
+	if m.confirmQuit {
+		out = overlay(m.w, m.h, " Quit and stop all processes? (y/N) ")
+	}
+	return out
+}
+
+// frame draws a bordered panel of exactly w×h with the title in the top border.
+// Lines are truncated (never wrapped) to the inner width.
+func frame(title, content string, w, h int, active bool) string {
+	color := colDim
+	if active {
+		color = colAccent
+	}
+	bs := lipgloss.NewStyle().Foreground(color)
+	innerW, innerH := max(1, w-2), max(1, h-2)
+
+	t := " " + title + " "
+	if lipgloss.Width(t) > innerW-1 {
+		t = lipgloss.NewStyle().MaxWidth(innerW - 1).Render(t)
+	}
+	top := bs.Render("╭─") + titleStyle.Foreground(color).Render(t) +
+		bs.Render(strings.Repeat("─", max(0, innerW-1-lipgloss.Width(t)))+"╮")
+
+	lines := strings.Split(content, "\n")
+	if len(lines) > innerH {
+		lines = lines[:innerH]
+	}
+	for len(lines) < innerH {
+		lines = append(lines, "")
+	}
+	for i, l := range lines {
+		lines[i] = lipgloss.NewStyle().MaxWidth(innerW).Render(l)
+	}
+	body := lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).BorderTop(false).BorderForeground(color).
+		Width(innerW).Height(innerH).
+		Render(strings.Join(lines, "\n"))
+	return top + "\n" + body
+}
+
+func (m model) statusPanel(w, h int) string {
+	var running, failed int
+	for _, p := range m.procs {
+		switch p.State {
+		case proc.Running:
+			running++
+		case proc.Failed:
+			failed++
+		}
+	}
+	c := fmt.Sprintf("%s · %d procs\n%s · %s",
+		m.configPath, len(m.procs),
+		stateStyle("running").Render(fmt.Sprintf("%d running", running)),
+		stateStyle("failed").Render(fmt.Sprintf("%d failed", failed)))
+	return frame("Status", c, w, h, false)
+}
+
+func (m model) listPanel(w, h int) string {
+	var b strings.Builder
+	for i, idx := range m.visible {
+		p := m.procs[idx]
+		s := p.State.String()
+		extra := ""
+		if p.Restarts > 0 {
+			extra = fmt.Sprintf(" ↻%d", p.Restarts)
+		}
+		line := fmt.Sprintf("%s %-14s %s%s", stateStyle(s).Render(stateIcon(s)), p.Name, stateStyle(s).Render(s), dimStyle.Render(extra))
+		if i == m.cursor && m.focus == panelList {
+			line = selStyle.Render(fmt.Sprintf("%s %-14s %s%s", stateIcon(s), p.Name, s, extra))
+		}
+		b.WriteString(line + "\n")
+	}
+	if m.filtering || m.filter.Value() != "" {
+		b.WriteString("\n" + m.filter.View())
+	}
+	title := "Processes"
+	if m.filter.Value() != "" {
+		title += " /" + m.filter.Value()
+	}
+	return frame(title, strings.TrimRight(b.String(), "\n"), w, h, m.focus == panelList)
+}
+
+func (m model) logsPanel(w, h int) string {
+	title := "Logs"
+	if sel, ok := m.selected(); ok {
+		title = "Logs: " + sel.Name
+	}
+	if !m.follow {
+		title += dimStyle.Render(" (paused)")
+	}
+	if len(m.matches) > 0 {
+		title += fmt.Sprintf(" [%d/%d]", m.matchIdx+1, len(m.matches))
+	}
+	content := m.logs.View()
+	if m.searching {
+		content = strings.TrimRight(content, "\n") + "\n" + m.search.View()
+	}
+	return frame(title, content, w, h, m.focus == panelLogs)
+}
+
+func (m model) footer() string {
+	k := func(key, desc string) string { return keyStyle.Render(key) + " " + desc }
+	var parts []string
+	if m.focus == panelList {
+		parts = []string{k("⏎", "logs"), k("s", "start"), k("d", "stop"), k("r", "restart"), k("/", "filter")}
+	} else {
+		parts = []string{k("esc", "back"), k("f", "follow"), k("/", "search"), k("n/N", "next/prev")}
+	}
+	parts = append([]string{k("?", "help")}, parts...)
+	parts = append(parts, k("+", "max"), k("q", "quit"))
+	return lipgloss.NewStyle().Width(m.w).MaxWidth(m.w).Render(" " + strings.Join(parts, "  "))
+}
+
+func (m model) helpView() string {
+	rows := []string{
+		"j/k ↑/↓      move          Enter/Tab   focus logs",
+		"Esc          back to list  +           maximize panel",
+		"s / d / r    start/stop/restart selected",
+		"f            toggle follow / (list) filter  / (logs) search",
+		"n / N        next/prev match",
+		"q / Ctrl+C   quit (asks if something is running)",
+		"",
+		dimStyle.Render("press any key to close"),
+	}
+	return overlay(m.w, m.h, strings.Join(rows, "\n"))
+}
+
+// overlay centers a bordered box on a w×h screen.
+func overlay(w, h int, content string) string {
+	box := activeStyle.Padding(0, 1).Render(content)
+	return lipgloss.Place(w, h, lipgloss.Center, lipgloss.Center, box)
+}
