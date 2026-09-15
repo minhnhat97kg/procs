@@ -84,9 +84,11 @@ name; a `Start` that arrives while a waiter is exiting bumps a generation the
 waiter re-checks before it deletes itself, so the request is never lost.
 
 **Goroutines are owned by the run that spawned them.** `run()` joins its pty
-reader and its metrics sampler before returning. The pty drain is bounded at one
-second because closing the master does not unblock a read parked on an escaped
-descendant — verified, not assumed.
+reader before returning; the pty drain is bounded at one second because closing
+the master does not unblock a read parked on an escaped descendant — verified,
+not assumed. CPU/RSS sampling is not owned by any one run: it is a single
+goroutine belonging to `Manager` (see below), started in `New` and stopped in
+`Close` the same way every other Manager-owned goroutine is.
 
 ## Testing notes
 
@@ -99,6 +101,17 @@ are called with no lock held.
 Process-spawning tests use `sh` and skip on Windows. Run everything with
 `-race`; several of the invariants above only fail under it.
 
-A caveat worth knowing when reading CPU/RSS: they are sampled from the pid
-`procs` spawned, which for `cmd: go run ./x` is the `sh` wrapper, not the
-compiled binary doing the work. Summing `p.Children()` would fix it.
+CPU/RSS are sampled by one goroutine owned by `Manager` (`internal/proc/sampler.go`),
+not per-process: every process `procs` spawns is a session leader (`pty.Start`
+sets `Setsid`), so its pid is also its process group id, and every descendant
+that hasn't escaped that group carries the same pgid. Each tick, the sampler
+takes one pass over `/proc/[0-9]*/stat`, sums jiffies and RSS per pgid, and
+attributes the total to whichever tracked process owns that pgid — so `cmd: go
+run ./x`'s real work, running in a child of the `sh` wrapper, is counted
+without walking any process tree. This is why a naive fix (gopsutil's
+`Children()`) was rejected: it globs and re-reads every `/proc/*/stat` on the
+machine per call, per tracked process, per tick. CPU is an interval rate
+(jiffies consumed since the previous tick), not a since-process-start average.
+This is Linux-only: `sampler_linux.go` does the `/proc` read (`//go:build
+linux`), and `sampler_other.go` (`//go:build !linux`) is a no-op that leaves
+CPU/RSS at 0 on every other platform.

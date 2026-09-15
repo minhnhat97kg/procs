@@ -43,9 +43,11 @@ for the deepest row, and drop back to the plain state word below that — see
 ○ once               stop  0.0%   0.0M  # ran once, exited 0
 ```
 
-(CPU/RSS are sampled from the process procs itself spawned — for a shell
-one-liner like these that's the `sh -c` wrapper, so it reads near zero here;
-a real `go run`/`pnpm dev` command reads the same way.)
+(CPU/RSS count the whole process group `procs` spawned — a real `go run
+./cmd/api` or `pnpm dev` command's actual work, running in a child of the
+shell wrapper, is included, not just the idle wrapper. These demo rows read
+near zero because the commands themselves are genuinely idle — each is a
+loop that mostly sleeps — not because of what's being sampled.)
 
 Things worth trying: `d` on `stubborn` (watch it take 3s, then die), `r` on `flaky`, `Enter` then `/` to search a log, `/` on the list to filter, `+` to maximize, `q` to quit — every child dies with it.
 
