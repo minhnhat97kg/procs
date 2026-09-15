@@ -1,0 +1,43 @@
+# Demo config — exercises every visible feature of procs.
+#   procs -f examples/demo.yaml
+#
+# Tree shape this produces:
+#   db
+#   └─ api
+#      ├─ web
+#      └─ worker
+#   cache
+#   flaky
+#   stubborn
+#   once
+
+db:
+  cmd: while true; do echo "[db] accepting connections"; sleep 2; done
+
+api:
+  cmd: while true; do echo "[api] GET /health 200  port=$PORT"; sleep 1; done
+  env:
+    PORT: "8080"
+  depends_on: [db]          # waits until db is running
+
+web:
+  cmd: while true; do printf '\033[36m[web]\033[0m built in %sms\n' $((RANDOM % 400)); sleep 1; done
+  depends_on: [api]         # colours survive: procs gives every process a PTY
+
+worker:
+  cmd: while true; do echo "[worker] job done"; sleep 3; done
+  depends_on: [api, db]     # two deps: nests under api, row shows "+1"
+
+cache:
+  cmd: while true; do echo "[cache] 0 evictions"; sleep 5; done
+
+flaky:
+  cmd: echo "[flaky] crashing on purpose"; exit 1
+  restart: on-failure       # watch RESTARTS climb; backoff 1s, 2s, 4s… capped at 30s
+
+stubborn:
+  cmd: trap '' TERM; while true; do echo "[stubborn] ignoring SIGTERM"; sleep 1; done
+  stop_grace: 3s            # press d: SIGTERM ignored, SIGKILL after 3s
+
+once:
+  cmd: echo "[once] ran once and exited cleanly"
