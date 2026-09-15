@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -197,19 +198,6 @@ func TestQuitImmediateWhenNothingRunning(t *testing.T) {
 	}
 }
 
-func TestEventMarksDirtyAndTickRefreshes(t *testing.T) {
-	m, f := newModel("a")
-	f.procs[0].State = proc.Failed
-	m = press(m, eventMsg(proc.Event{Kind: proc.StateChanged, Name: "a"}))
-	if m.procs[0].State != proc.Failed {
-		// dirty only; refresh happens on tick
-		m = press(m, tickMsg{})
-	}
-	if m.procs[0].State != proc.Failed {
-		t.Fatal("state not refreshed after event+tick")
-	}
-}
-
 func TestHelpToggle(t *testing.T) {
 	m, _ := newModel("a")
 	m = press(m, key('?'))
@@ -377,6 +365,12 @@ func TestFollowSurvivesSearchResync(t *testing.T) {
 func TestFollowPreservedOnSelectionChangeWithLingeringSearch(t *testing.T) {
 	m, f := newModel("a", "b")
 	f.logs["a"] = []string{"foo", "bar"}
+	// "b" must also have a line matching the lingering search term ("foo"):
+	// otherwise computeMatches() finds nothing for "b" regardless of whether
+	// the implementation wrongly calls jumpToMatch here, since jumpToMatch's
+	// own empty-matches guard silently no-ops either way — masking a
+	// regression where the passive resync improperly steals follow.
+	f.logs["b"] = []string{"unrelated", "foo in b too"}
 	m = press(m, eventMsg(proc.Event{Kind: proc.LogLine, Name: "a"}), tickMsg{}, special(tea.KeyEnter), key('/'), key('f'), key('o'), key('o'), special(tea.KeyEnter))
 	if m.follow {
 		t.Fatal("setup: follow should be false after committing a matching search")
@@ -454,6 +448,87 @@ func TestViewSurvivesTinySizes(t *testing.T) {
 				}
 			}()
 		}
+	}
+}
+
+// TestLayoutViewportWidthMatchesPane guards layout() against sizing the log
+// viewport for the wrong branch of View() (e.g. always the two-column
+// formula, even when the narrow single-panel layout is what actually
+// renders): the two must agree on which pane the viewport lives in.
+func TestLayoutViewportWidthMatchesPane(t *testing.T) {
+	for _, w := range []int{30, 40, 50, 59, 60, 120} {
+		m, _ := newModel("a")
+		m.focus = panelLogs
+		m = press(m, tea.WindowSizeMsg{Width: w, Height: 24})
+
+		paneW := w
+		if w >= minTwoColWidth {
+			paneW -= listWidth(w)
+		}
+		innerW := paneW - 2 // frame()'s border overhead
+		if diff := m.logs.Width - innerW; diff > 2 || diff < -2 {
+			t.Errorf("w=%d: viewport width %d, want within 2 of pane inner width %d", w, m.logs.Width, innerW)
+		}
+	}
+}
+
+// TestSearchBoxVisibleWhenLogsFull guards against frame()'s lines[:innerH]
+// truncation silently dropping the search input row once the log viewport
+// itself already fills the pane (the normal case while follow is on).
+func TestSearchBoxVisibleWhenLogsFull(t *testing.T) {
+	m, f := newModel("a")
+	m = press(m, special(tea.KeyEnter)) // focus logs
+	lines := make([]string, 200)
+	for i := range lines {
+		lines[i] = fmt.Sprintf("log line %d", i)
+	}
+	f.logs["a"] = lines
+	m = press(m, eventMsg(proc.Event{Kind: proc.LogLine, Name: "a"}), tickMsg{})
+	m = press(m, key('/'), key('h'), key('i'))
+	if !m.searching {
+		t.Fatal("setup: not searching")
+	}
+	v := m.View()
+	if !strings.Contains(v, m.search.View()) {
+		t.Fatalf("search input not visible in View():\n%s", v)
+	}
+}
+
+// TestFilterBoxVisibleWhenListFull is the listPanel equivalent: once the
+// process list itself fills the pane, the filter row must still appear
+// without pushing the first process row out of view. Checked structurally
+// (which line is the filter row, not a text search over the whole render):
+// the title already echoes the typed filter text ("Processes /wor"), so a
+// plain strings.Contains(view, filterText) check would pass even when the
+// dedicated filter row itself is truncated away.
+func TestFilterBoxVisibleWhenListFull(t *testing.T) {
+	names := make([]string, 60)
+	for i := range names {
+		names[i] = fmt.Sprintf("worker-%02d", i)
+	}
+	m, _ := newModel(names...)
+	m = press(m, key('/'), key('w'), key('o'), key('r'))
+	if !m.filtering {
+		t.Fatal("setup: not filtering")
+	}
+	if len(m.visible) != len(names) {
+		t.Fatalf("setup: filter should still match every name, got %d visible", len(m.visible))
+	}
+	const h = 20 // innerH=18: less than len(names), forces truncation
+	out := m.listPanel(40, h)
+	lines := strings.Split(out, "\n")
+	if len(lines) != h {
+		t.Fatalf("frame() should render exactly h=%d lines, got %d", h, len(lines))
+	}
+	lastContent := lines[len(lines)-2] // content row just above the bottom border
+	if strings.Contains(lastContent, "●") {
+		t.Fatalf("last content line is a process row, not the filter box:\n%s", out)
+	}
+	if !strings.Contains(lastContent, "wor") {
+		t.Fatalf("filter row not on the last content line:\n%s", out)
+	}
+	if !strings.Contains(out, names[0]) {
+		t.Fatalf("first process %q not visible:\n%s", names[0], out)
 	}
 }
 

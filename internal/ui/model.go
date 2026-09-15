@@ -209,12 +209,25 @@ func (m *model) jumpToMatch() {
 	m.logs.SetYOffset(max(0, m.matches[m.matchIdx]-m.logs.Height/2))
 }
 
+// layout sizes the log viewport to match the pane View() will actually
+// render it into. It must mirror View()'s three-way branch (maximize /
+// narrow single-panel / two-column) exactly, or the viewport is measured for
+// a pane it never appears in.
 func (m *model) layout() {
-	// Sizes are computed in view.go (Task 9) from w/h; here only the viewport.
-	lw := listWidth(m.w)
-	logW, logH := m.w-lw-4, m.h-3 // borders + footer
-	if m.maximize {
+	logH := m.h - 3 // borders + footer, same regardless of branch (see View)
+	var logW int
+	switch {
+	case m.maximize, m.w < minTwoColWidth:
+		// Single full-width panel, whichever is focused (see View).
 		logW = m.w - 2
+	default:
+		lw := listWidth(m.w)
+		logW = m.w - lw - 4
+	}
+	if m.searching {
+		// Reserve the search box's line so frame()'s innerH truncation
+		// doesn't drop it (see logsPanel in view.go).
+		logH--
 	}
 	m.logs.Width, m.logs.Height = max(1, logW), max(1, logH)
 }
@@ -264,7 +277,11 @@ func (m model) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	// textinput needs, unlike "q" or "esc" which filtering/searching must
 	// see first.
 	if k.Type == tea.KeyCtrlC {
+		wasSearching := m.searching
 		m.filtering, m.searching, m.showHelp = false, false, false
+		if wasSearching {
+			m.layout()
+		}
 		if m.anyRunning() {
 			m.confirmQuit = true
 			return m, nil
@@ -340,6 +357,7 @@ func (m model) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		} else {
 			m.searching = true
 			m.search.Focus()
+			m.layout() // shrink the viewport by one line for the search box
 		}
 	case "n", "N":
 		if len(m.matches) > 0 {
@@ -414,10 +432,12 @@ func (m model) updateSearchInput(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.searching = false
 		m.search.Blur()
 		m.matches = nil
+		m.layout() // give the reserved line back to the viewport
 		return m, nil
 	case "enter":
 		m.searching = false
 		m.search.Blur()
+		m.layout() // give the reserved line back to the viewport
 		m.runSearch()
 		return m, nil
 	}

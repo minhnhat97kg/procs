@@ -23,6 +23,9 @@ func (m model) View() string {
 	if m.showHelp {
 		return m.helpView()
 	}
+	if m.confirmQuit {
+		return overlay(m.w, m.h, " Quit and stop all processes? (y/N) ")
+	}
 	footer := m.footer()
 	bodyH := m.h - 1 // footer line
 
@@ -49,11 +52,7 @@ func (m model) View() string {
 		)
 		body = lipgloss.JoinHorizontal(lipgloss.Top, left, m.logsPanel(m.w-lw, bodyH))
 	}
-	out := lipgloss.JoinVertical(lipgloss.Left, body, footer)
-	if m.confirmQuit {
-		out = overlay(m.w, m.h, " Quit and stop all processes? (y/N) ")
-	}
-	return out
+	return lipgloss.JoinVertical(lipgloss.Left, body, footer)
 }
 
 // frame draws a bordered panel of exactly w×h with the title in the top border.
@@ -124,8 +123,20 @@ func (m model) statusPanel(w, h int) string {
 }
 
 func (m model) listPanel(w, h int) string {
+	showFilter := m.filtering || m.filter.Value() != ""
+	// Reserve the blank line + filter row (mirrors frame()'s own innerH so
+	// the process rows we emit plus the filter row never exceed it — otherwise
+	// frame()'s lines[:innerH] truncation drops the filter row, which
+	// showFilter added to be seen, rather than a process row).
+	maxRows := max(1, h-2)
+	if showFilter {
+		maxRows -= 2
+	}
 	var b strings.Builder
 	for i, idx := range m.visible {
+		if i >= maxRows {
+			break
+		}
 		p := m.procs[idx]
 		s := p.State.String()
 		extra := ""
@@ -138,7 +149,7 @@ func (m model) listPanel(w, h int) string {
 		}
 		b.WriteString(line + "\n")
 	}
-	if m.filtering || m.filter.Value() != "" {
+	if showFilter {
 		b.WriteString("\n" + m.filter.View())
 	}
 	title := "Processes"
