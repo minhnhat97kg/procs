@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -18,6 +19,8 @@ type fakeBackend struct {
 	logs  map[string][]string
 	calls []string
 	ch    chan proc.Event
+
+	stopSleep time.Duration // Stop blocks this long before returning; simulates a slow cascade.
 }
 
 func newFake(names ...string) *fakeBackend {
@@ -39,8 +42,14 @@ func (f *fakeBackend) List() []proc.Snapshot {
 func (f *fakeBackend) Logs(n string) []string {
 	return append([]string(nil), f.logs[n]...)
 }
-func (f *fakeBackend) Start(n string) error                   { f.calls = append(f.calls, "start:"+n); return nil }
-func (f *fakeBackend) Stop(n string) error                    { f.calls = append(f.calls, "stop:"+n); return nil }
+func (f *fakeBackend) Start(n string) error { f.calls = append(f.calls, "start:"+n); return nil }
+func (f *fakeBackend) Stop(n string) error {
+	if f.stopSleep > 0 {
+		time.Sleep(f.stopSleep)
+	}
+	f.calls = append(f.calls, "stop:"+n)
+	return nil
+}
 func (f *fakeBackend) Restart(n string) error                 { f.calls = append(f.calls, "restart:"+n); return nil }
 func (f *fakeBackend) StartAll(context.Context) error         { return nil }
 func (f *fakeBackend) StopAll(context.Context) error          { return nil }
@@ -116,11 +125,38 @@ func TestPlusTogglesMaximize(t *testing.T) {
 
 func TestActionsTargetSelectedProcess(t *testing.T) {
 	m, f := newModel("a", "b")
-	m = press(m, key('j'), key('s'), key('d'), key('r'))
+	m = press(m, key('j'))
+	for _, r := range []rune{'s', 'd', 'r'} {
+		m2, cmd := m.Update(key(r))
+		m = m2.(model)
+		if cmd == nil {
+			t.Fatalf("expected a cmd for key %q", string(r))
+		}
+		cmd() // dispatched asynchronously by the real program; run it inline here
+	}
 	want := []string{"start:b", "stop:b", "restart:b"}
 	if len(f.calls) != 3 || f.calls[0] != want[0] || f.calls[1] != want[1] || f.calls[2] != want[2] {
 		t.Fatalf("calls %v", f.calls)
 	}
+}
+
+// TestActionKeysDoNotBlockUpdate guards against the UI freezing while a
+// backend call (Stop's cascade in particular, which now waits on every
+// dependency level with no deadline) is in flight: Update must dispatch the
+// call in the background and return immediately, not block until it's done.
+func TestActionKeysDoNotBlockUpdate(t *testing.T) {
+	m, f := newModel("a")
+	f.stopSleep = 200 * time.Millisecond
+
+	start := time.Now()
+	m2, cmd := m.Update(key('d'))
+	if elapsed := time.Since(start); elapsed > 50*time.Millisecond {
+		t.Fatalf("Update blocked for %v, want well under stopSleep", elapsed)
+	}
+	if cmd == nil {
+		t.Fatal("expected a non-nil tea.Cmd to dispatch Stop in the background")
+	}
+	_ = m2
 }
 
 func TestFilterNarrowsListAndEscClears(t *testing.T) {
@@ -318,6 +354,42 @@ func TestActionKeysIgnoredWhenLogsFocused(t *testing.T) {
 		if c == "stop:a" {
 			t.Fatalf("stop should not fire while logs panel is focused: calls %v", f.calls)
 		}
+	}
+}
+
+// TestActionKeysDoNotScrollInfoView guards against the same invisible-
+// mutation class f/n/N were already guarded against: with the Info view
+// showing, "d" (bound to half-page-down in the logs viewport) must not
+// silently scroll the invisible logs viewport, and none of s/d/r should
+// dispatch a backend call while there's no process list focus to act on
+// behalf of.
+func TestActionKeysDoNotScrollInfoView(t *testing.T) {
+	m, f := newModel("a")
+	lines := make([]string, 200)
+	for i := range lines {
+		lines[i] = fmt.Sprintf("log line %d", i)
+	}
+	f.logs["a"] = lines
+	m = press(m, eventMsg(proc.Event{Kind: proc.LogLine, Name: "a"}), tickMsg{})
+	m = press(m, special(tea.KeyEnter), key('i')) // focus main panel, switch to Info
+	if m.mainView != viewInfo {
+		t.Fatal("setup: not in Info view")
+	}
+	m.follow = false // otherwise refresh() would re-pin YOffset to the bottom regardless
+	m.logs.SetYOffset(0)
+	before := m.logs.YOffset
+	for _, r := range []rune{'s', 'd', 'r'} {
+		m2, cmd := m.Update(key(r))
+		m = m2.(model)
+		if cmd != nil {
+			t.Fatalf("key %q dispatched a cmd while Info view held focus", string(r))
+		}
+	}
+	if m.logs.YOffset != before {
+		t.Fatalf("logs viewport scrolled while invisible: before=%d after=%d", before, m.logs.YOffset)
+	}
+	if len(f.calls) != 0 {
+		t.Fatalf("backend calls made while Info view held focus: %v", f.calls)
 	}
 }
 

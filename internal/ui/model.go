@@ -31,6 +31,14 @@ const (
 type (
 	eventMsg proc.Event
 	tickMsg  struct{}
+	// actionDoneMsg is a no-op marker returned once a backend Start/Stop/
+	// Restart call (dispatched as a tea.Cmd so it can't block Update)
+	// finishes. Its effect reaches the UI through the normal event
+	// stream + tick refresh, same as if the user had triggered it some other
+	// way, so there is nothing to carry in the message itself; errors are
+	// swallowed here the same way the old synchronous call site swallowed
+	// them (surfaced as a state change, not a UI error surface).
+	actionDoneMsg struct{}
 )
 
 const refreshEvery = 50 * time.Millisecond
@@ -375,21 +383,14 @@ func (m model) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.dirty = true
 		}
 	case "s", "d", "r":
+		if m.focus == panelLogs && m.mainView != viewLogs {
+			break // navigate's fallthrough would scroll the invisible logs viewport; same guard as f/n/N
+		}
 		if m.focus != panelList {
 			return m.navigate(k)
 		}
 		if sel, ok := m.selected(); ok {
-			var err error
-			switch k.String() {
-			case "s":
-				err = m.be.Start(sel.Name)
-			case "d":
-				err = m.be.Stop(sel.Name)
-			case "r":
-				err = m.be.Restart(sel.Name)
-			}
-			_ = err // surfaced via state change; nothing else to do in v1
-			m.dirty = true
+			return m, m.dispatchAction(k.String(), sel.Name)
 		}
 	case "i":
 		// Only meaningful for the main panel; the list has no Info view of
@@ -439,6 +440,31 @@ func (m model) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.navigate(k)
 	}
 	return m, nil
+}
+
+// dispatchAction runs a Start/Stop/Restart call on the backend as a tea.Cmd
+// instead of inline: Stop's cascade now waits (with no deadline) on every
+// dependency level, and Restart cascade-stops before it starts back up, so
+// calling either synchronously inside Update would freeze the whole TUI —
+// no repaint, no way to cancel — for as long as the cascade takes. Returning
+// it as a tea.Cmd lets Update return immediately; bubbletea runs the call in
+// its own goroutine and the result (state changes) still reaches the UI
+// through the normal event stream + tick refresh, same as any other change.
+func (m model) dispatchAction(key, name string) tea.Cmd {
+	be := m.be
+	return func() tea.Msg {
+		var err error
+		switch key {
+		case "s":
+			err = be.Start(name)
+		case "d":
+			err = be.Stop(name)
+		case "r":
+			err = be.Restart(name)
+		}
+		_ = err // surfaced via state change; nothing else to do in v1
+		return actionDoneMsg{}
+	}
 }
 
 func (m model) navigate(k tea.KeyMsg) (tea.Model, tea.Cmd) {
