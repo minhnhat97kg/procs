@@ -57,4 +57,9 @@ Headless, for CI or a tmux pane:
 
 Run the test suite with `go test -race ./...`.
 
+## Documentation
+
+- [docs/configuration.md](docs/configuration.md) — every `procs.yaml` field, what `s`/`d`/`r` cascade to, and why `${VAR}` and `$VAR` behave differently.
+- [docs/architecture.md](docs/architecture.md) — package layout, the `Backend` seam, and the concurrency invariants (each one was a shipped bug).
+
 Keys: `j/k`/`↑/↓` move · `g/G` top/bottom · `Enter`/`Tab` logs · `Esc` back · `+` maximize · `s` start · `d` stop (cascades to dependents) · `r` restart (cascades both ways) · `i` switch the main panel between Logs and Info (state, PID, CPU/memory, command, env…) · `f` follow · `/` filter (list) or search (logs, Logs view only) · `n/N` next/prev match (Logs view only) · `?` help · `q`/`Ctrl+C` quit.

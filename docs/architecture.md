@@ -1,0 +1,104 @@
+# Architecture
+
+```
+cmd/procs        flags, config discovery, signal handling, headless mode
+  └─ internal/config    procs.yaml -> []proc.Config   (validation delegated to proc.New)
+  └─ internal/proc      Process (one per command) + Manager (owns them all)
+  └─ internal/ui        bubbletea model + view, talks only to proc.Backend
+       └─ internal/ring fixed-size log line buffer
+```
+
+## The Backend seam
+
+`internal/ui` imports `internal/proc` for exactly one interface:
+
+```go
+type Backend interface {
+	List() []Snapshot
+	Logs(name string) []string
+	Start(name string) error
+	Stop(name string) error
+	Restart(name string) error
+	StartAll(ctx context.Context) error
+	StopAll(ctx context.Context) error
+	Subscribe() (<-chan Event, func())
+	Close() error
+}
+```
+
+There is no reference to `Manager` anywhere in `internal/ui`. A daemon mode — a
+background `procs` plus an `attach` client — needs a second `Backend` speaking
+over a socket and no UI changes at all. Keep it that way.
+
+## Data flow
+
+Core events are a *hint*, never the data:
+
+```
+Process.setState / log line  ->  Manager.emit  ->  subscriber channel (buffer 256)
+                                                        |
+UI: eventMsg sets dirty  ->  50ms tick  ->  be.List() / be.Logs()  ->  render
+```
+
+`emit` sends non-blockingly and **drops** on a full subscriber. That is safe
+because the UI never reads an event's payload: it only sets a dirty flag and
+re-reads everything from `List()`/`Logs()`. A drop costs at most one frame.
+
+Never make `emit` blocking. `Process.Stop` transitively waits on it, so a
+blocking `emit` deadlocks any consumer that also calls `Stop`.
+
+## Invariants
+
+Each of these was a shipped bug at least once. Breaking one does not fail a
+build — it produces a process that silently never starts, or a hang.
+
+**`state` is written in exactly three places.** `setState` plus two documented
+inlined transitions (`Stop`'s move to `Stopping`, `transitionToStartingLocked`).
+`setState` is the only emitter of `StateChanged`. Callers must not hold `p.mu`
+when calling it.
+
+**Every stop path ends in SIGKILL,** and signals go to the process group
+(`syscall.Kill(-pgid, sig)`), never a bare pid. `pgid()` returns 0 rather than a
+reaped pid — signalling `-pid` after the kernel recycles it hits a stranger.
+
+**`userStopped` is the latch that says "the user asked for this to be down".**
+It is set before the liveness check, so it also cancels an armed restart timer.
+Anything that starts a process automatically must go through
+`startIfNotStopped`, which re-checks it under `p.mu`. `Manager.Start` clears it,
+because that path *is* the user asking.
+
+**Waiting on a dependency is edge-based, not level-based.** `waitRunning` polls,
+so it also compares a `runningGen` counter bumped on every entry to `Running`. A
+dependency that flaps faster than the poll interval would otherwise never be
+observed running, and its dependents would park forever. The predecessor of this
+— a one-shot `Ready()` latch — had the mirror bug: it stayed closed after the
+first run, so nothing waited on a *restarted* dependency.
+
+**Cascades clear the whole set's latch before starting any of it.** Clearing one
+process at a time races: a dependent's waiter reads its dependency's latch, sees
+it still set, and gives up permanently. Three separate bugs came from this one
+shape.
+
+**A waiter must never be silently dropped.** `Manager.Start` dedupes waiters by
+name; a `Start` that arrives while a waiter is exiting bumps a generation the
+waiter re-checks before it deletes itself, so the request is never lost.
+
+**Goroutines are owned by the run that spawned them.** `run()` joins its pty
+reader and its metrics sampler before returning. The pty drain is bounded at one
+second because closing the master does not unblock a read parked on an escaped
+descendant — verified, not assumed.
+
+## Testing notes
+
+`restartBase` and `sampleInterval` are package `var`s so tests can shrink them.
+`Manager` carries two `nil`-by-default hooks (`testBeforeWaiterExit`,
+`testBeforeRestartStart`) that let a test land a sub-microsecond race
+deterministically; natural timing reproduced it 0 times in ~600 attempts. They
+are called with no lock held.
+
+Process-spawning tests use `sh` and skip on Windows. Run everything with
+`-race`; several of the invariants above only fail under it.
+
+A caveat worth knowing when reading CPU/RSS: they are sampled from the pid
+`procs` spawned, which for `cmd: go run ./x` is the `sh` wrapper, not the
+compiled binary doing the work. Summing `p.Children()` would fix it.
