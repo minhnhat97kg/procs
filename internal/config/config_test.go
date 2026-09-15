@@ -2,6 +2,7 @@ package config
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -75,6 +76,32 @@ func TestLoadValidation(t *testing.T) {
 			}
 			if !strings.HasPrefix(err.Error(), p+": ") {
 				t.Fatalf("error must be prefixed with path: %v", err)
+			}
+		})
+	}
+}
+
+func TestExpandOnlyBracedVars(t *testing.T) {
+	t.Setenv("PROCS_TEST_VAR", "xyz")
+	cases := []struct{ name, cmd, want string }{
+		{"braced set", "echo ${PROCS_TEST_VAR}", "echo xyz"},
+		{"braced unset", "echo ${PROCS_UNSET_VAR_ZZZ}", "echo "},
+		{"bare loop var", "for i in 1 2 3; do echo $i; done", "for i in 1 2 3; do echo $i; done"},
+		{"awk positional", "awk '{print $1}' f", "awk '{print $1}' f"},
+		{"pid var", "echo $$", "echo $$"},
+		{"command substitution", "echo $(date +%T)", "echo $(date +%T)"},
+		{"bare var not expanded", "echo $PROCS_TEST_VAR", "echo $PROCS_TEST_VAR"},
+		{"invalid braced name", "echo ${1}", "echo ${1}"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			p := write(t, t.TempDir(), fmt.Sprintf("a:\n  cmd: %q\n", c.cmd))
+			cfgs, err := Load(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfgs[0].Cmd != c.want {
+				t.Fatalf("got %q, want %q", cfgs[0].Cmd, c.want)
 			}
 		})
 	}

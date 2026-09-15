@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -93,14 +94,14 @@ func toConfig(name string, e entry, base string) (proc.Config, error) {
 	}
 	c := proc.Config{
 		Name:      name,
-		Cmd:       os.ExpandEnv(e.Cmd),
+		Cmd:       expandBraced(e.Cmd),
 		DependsOn: e.DependsOn,
 		Restart:   proc.RestartNo,
 		StopGrace: proc.DefaultStopGrace,
 		Env:       map[string]string{},
 	}
 	for k, v := range e.Env {
-		c.Env[k] = os.ExpandEnv(v)
+		c.Env[k] = expandBraced(v)
 	}
 	c.Cwd = base
 	if e.Cwd != "" {
@@ -126,6 +127,18 @@ func toConfig(name string, e entry, base string) (proc.Config, error) {
 	}
 	return c, nil
 }
+
+// expandBraced substitutes ${VAR} from the environment and leaves every other
+// dollar form ($VAR, $1, $$, $(cmd)) for the shell to handle at run time. A
+// malformed ${...} that isn't a valid identifier (e.g. ${1}, ${}, ${A-B}) is
+// left verbatim rather than treated as an expansion.
+func expandBraced(s string) string {
+	return bracedVar.ReplaceAllStringFunc(s, func(m string) string {
+		return os.Getenv(m[2 : len(m)-1])
+	})
+}
+
+var bracedVar = regexp.MustCompile(`\$\{[A-Za-z_][A-Za-z0-9_]*\}`)
 
 // nodeReader re-encodes one mapping node so a strict (KnownFields) decoder can
 // consume it; yaml.v3 has no strict Node.Decode.
