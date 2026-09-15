@@ -128,8 +128,9 @@ func (m *Manager) Logs(name string) []string {
 }
 
 // Start clears any previous user-stop latch and spawns the process. If it has
-// dependencies, spawning happens in the background once every dependency has
-// signaled Ready; a racing Stop() wins over that deferred spawn.
+// dependencies, spawning happens in the background once every dependency's
+// current state reaches Running; a racing Stop() wins over that deferred
+// spawn.
 func (m *Manager) Start(name string) error {
 	p, err := m.get(name)
 	if err != nil {
@@ -142,14 +143,16 @@ func (m *Manager) Start(name string) error {
 	if len(deps) == 0 {
 		return p.Start()
 	}
-	// ponytail: waiter parks on dp.Ready() forever if the dependency is
+	// ponytail: waiter parks in waitRunning forever if the dependency is
 	// never started — one goroutine per never-started dep, acceptable
 	// while manager lifetime == program lifetime; give StopAll a
-	// manager-wide closed channel if that changes.
+	// manager-wide cancellation if that changes.
 	go func() {
 		for _, d := range deps {
 			dp, _ := m.get(d)
-			<-dp.Ready()
+			if !dp.waitRunning() {
+				return // dependency was stopped by the user; don't drag this one up
+			}
 		}
 		p.startIfNotStopped()
 	}()

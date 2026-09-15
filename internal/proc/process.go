@@ -42,8 +42,6 @@ type Process struct {
 	runStarted  time.Time // set when a run (manual or automatic) begins Starting
 	userStopped bool
 	done        chan struct{} // closed when the current run's Wait returned
-	ready       chan struct{} // closed the first time we reach Running
-	readyOnce   sync.Once
 
 	logs *ring.Buffer
 	// emit publishes an Event. It is called from run() and its pty-reader
@@ -70,7 +68,6 @@ func newProcess(cfg Config, emit func(Event)) *Process {
 		state: Pending,
 		since: time.Now(),
 		done:  done,
-		ready: make(chan struct{}),
 		logs:  ring.New(DefaultLogLines),
 		emit:  emit,
 	}
@@ -94,9 +91,6 @@ func (p *Process) setState(s State) {
 	p.since = time.Now()
 	name := p.cfg.Name
 	p.mu.Unlock()
-	if s == Running {
-		p.readyOnce.Do(func() { close(p.ready) })
-	}
 	p.emit(Event{Kind: StateChanged, Name: name, State: s})
 }
 
@@ -176,8 +170,8 @@ func (p *Process) run(done chan struct{}) {
 	stopped := p.userStopped
 	p.mu.Unlock()
 	// A Stop() that arrived while we were still Starting must not be
-	// overwritten by an announcement of Running (and Ready must not close):
-	// the user already asked for this run to end.
+	// overwritten by an announcement of Running: the user already asked for
+	// this run to end.
 	if !stopped {
 		p.setState(Running)
 	}
@@ -354,7 +348,28 @@ func (p *Process) Stop() error {
 	return nil
 }
 
-func (p *Process) Ready() <-chan struct{} { return p.ready }
+// waitRunning polls p's state until it reaches Running or is stopped by the
+// user, returning whether it reached Running. A one-shot Ready() latch cannot
+// be used here: after a restart it is already closed, so a dependent waiting
+// on it would spawn before this process actually came back up — depends_on
+// would silently stop meaning anything after the first start. There is no
+// deadline: like the old Ready()-based wait, a dependency that is never
+// started leaves the caller's waiter goroutine parked here forever (see
+// Manager.Start's ponytail comment on why that leak is acceptable).
+func (p *Process) waitRunning() bool {
+	for {
+		p.mu.Lock()
+		state, stopped := p.state, p.userStopped
+		p.mu.Unlock()
+		if state == Running {
+			return true
+		}
+		if stopped {
+			return false
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
 
 func (p *Process) Wait() <-chan struct{} {
 	p.mu.Lock()

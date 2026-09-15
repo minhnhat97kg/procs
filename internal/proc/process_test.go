@@ -113,18 +113,6 @@ func TestStopForceKillsAfterGrace(t *testing.T) {
 	}
 }
 
-func TestReadyClosesOnRunning(t *testing.T) {
-	skipOnWindows(t)
-	p := newProcess(Config{Name: "r", Cmd: "sleep 100"}, func(Event) {})
-	_ = p.Start()
-	select {
-	case <-p.Ready():
-	case <-time.After(3 * time.Second):
-		t.Fatal("Ready never closed")
-	}
-	_ = p.Stop()
-}
-
 func TestEmitsStateAndLogEvents(t *testing.T) {
 	skipOnWindows(t)
 	var mu sync.Mutex

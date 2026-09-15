@@ -428,6 +428,101 @@ func TestStopLeafDoesNotTouchDependencies(t *testing.T) {
 	}
 }
 
+// TestDependsOnHonouredOnRestart guards against a one-shot Ready() latch:
+// once db has been Running once, its Ready() channel is closed forever, so a
+// dependent waiting on that stale channel would spawn immediately on every
+// subsequent restart instead of waiting for db to actually come back up.
+// Uses the event stream (not polling) so the observed order is exactly the
+// order state transitions actually happened in, not an artifact of poll gaps.
+func TestDependsOnHonouredOnRestart(t *testing.T) {
+	skipOnWindows(t)
+	m, err := New([]Config{
+		{Name: "db", Cmd: "sleep 100"},
+		{Name: "api", Cmd: "sleep 100", DependsOn: []string{"db"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_ = m.StartAll(ctx)
+	waitFor(t, m, "db", Running, 3*time.Second)
+	waitFor(t, m, "api", Running, 3*time.Second)
+
+	ch, unsub := m.Subscribe()
+	defer unsub()
+
+	// Repeat the cycle: the race this guards against (a dependent racing
+	// ahead of a dependency it has already seen Running once) doesn't
+	// reproduce on every single restart on every machine, so one shot is not
+	// a reliable falsifier. A handful of cycles reliably trips it against the
+	// old Ready()-latch code while costing only a few restarts against a
+	// fixed implementation, which passes every cycle by construction.
+	for i := 0; i < 5; i++ {
+		if err := m.Restart("db"); err != nil {
+			t.Fatal(err)
+		}
+
+		var dbRunning, apiRunning bool
+		deadline := time.After(5 * time.Second)
+		for !dbRunning || !apiRunning {
+			select {
+			case e := <-ch:
+				if e.Kind != StateChanged || e.State != Running {
+					continue
+				}
+				switch e.Name {
+				case "db":
+					dbRunning = true
+				case "api":
+					if !dbRunning {
+						t.Fatalf("cycle %d: api reached Running before db came back up", i)
+					}
+					apiRunning = true
+				}
+			case <-deadline:
+				t.Fatalf("cycle %d: timed out waiting for db and api to reach Running again", i)
+			}
+		}
+	}
+}
+
+// TestDependentNotStartedWhenDependencyStaysStopped: once db is stopped (and
+// stays stopped), starting api alone must not bring it up — db's Ready()
+// channel is already closed from its first run, so a waiter keyed off that
+// stale channel would spawn api regardless.
+func TestDependentNotStartedWhenDependencyStaysStopped(t *testing.T) {
+	skipOnWindows(t)
+	m, err := New(dbApiWebWorker())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_ = m.StartAll(ctx)
+	waitFor(t, m, "api", Running, 3*time.Second)
+
+	if err := m.Stop("db"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, m, "db", Stopped, 3*time.Second)
+	waitFor(t, m, "api", Stopped, 3*time.Second)
+
+	if err := m.Start("api"); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if s := snap(m, "api").State; s == Running {
+			t.Fatal("api reached Running while db stayed stopped")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if s := snap(m, "db").State; s != Stopped {
+		t.Fatalf("db: want Stopped, got %s", s)
+	}
+}
+
 func snap(m *Manager, name string) Snapshot {
 	for _, s := range m.List() {
 		if s.Name == name {
