@@ -232,15 +232,24 @@ func rowText(p proc.Snapshot, prefix string, innerW int, metrics bool) string {
 	icon := stateStyle(full).Render(stateIcon(full))
 
 	if !metrics {
-		// Unchanged from before metrics existed: today's look, byte for byte.
+		// Narrow pane: the state word is the row's most useful field, so it is
+		// reserved first and the optional parts are dropped in order of least
+		// value (deps, then the restart count) before the name is truncated.
+		// A fixed-width name column would push the state off the row instead.
+		avail := innerW - lipgloss.Width(prefix) - 2 - 1 - lipgloss.Width(full)
 		extra := ""
+		if deps := len(p.DependsOn) - 1; deps > 0 {
+			if e := fmt.Sprintf(" +%d deps", deps); avail-lipgloss.Width(e) >= minNameWidth {
+				extra = e
+			}
+		}
 		if p.Restarts > 0 {
-			extra = fmt.Sprintf(" ↻%d", p.Restarts)
+			if e := fmt.Sprintf(" ↻%d", p.Restarts); avail-lipgloss.Width(extra+e) >= minNameWidth {
+				extra = e + extra
+			}
 		}
-		if len(p.DependsOn) > 1 {
-			extra += fmt.Sprintf(" +%d deps", len(p.DependsOn)-1)
-		}
-		return prefix + fmt.Sprintf("%s %-14s %s%s", icon, p.Name, stateStyle(full).Render(full), dimStyle.Render(extra))
+		n := max(minNameWidth, avail-lipgloss.Width(extra))
+		return prefix + fmt.Sprintf("%s %s %s%s", icon, padCells(p.Name, n), stateStyle(full).Render(full), dimStyle.Render(extra))
 	}
 
 	// Metrics on: no room left for "+N deps" (Info already lists the full

@@ -36,3 +36,23 @@ func TestPadCellsIsCellAccurate(t *testing.T) {
 		}
 	}
 }
+
+// With metrics off (a narrow pane) the state word must survive: it is the row's
+// most useful field, and a fixed-width name column used to push it off the row.
+func TestNarrowRowKeepsStateWord(t *testing.T) {
+	deep := "   ├─ " // depth 2
+	for _, w := range []int{28, 34, 40, 50} {
+		inner := w - 2
+		snap := proc.Snapshot{
+			Name: "a-rather-long-process-name", State: proc.Running,
+			Restarts: 12, DependsOn: []string{"a", "b", "c"},
+		}
+		row := rowText(snap, deep, inner, false)
+		if got := lipgloss.Width(row); got > inner {
+			t.Errorf("w=%d: row is %d cells, want <= %d: %q", w, got, inner, stripANSI(row))
+		}
+		if !strings.Contains(stripANSI(row), "running") {
+			t.Errorf("w=%d: state word missing from %q", w, stripANSI(row))
+		}
+	}
+}
