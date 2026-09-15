@@ -124,10 +124,19 @@ func (p *Process) transitionToStartingLocked() {
 // user previously stopped can be started again.
 func (p *Process) Start() error {
 	p.mu.Lock()
-	switch p.state {
+	switch s := p.state; s {
 	case Starting, Running, Stopping:
+		// s, not p.state: p.state can change the instant p.mu is released
+		// below (another goroutine's run()/setState racing us), so the
+		// error message must use the value read under the lock, not
+		// re-read it afterward — the pre-existing form of this (reading
+		// p.state again on the return line, after Unlock) was a real,
+		// race-detector-confirmed bug, just one no test happened to call
+		// Start() rapidly/concurrently enough on a live process to trigger
+		// before Manager.Start began cascading (see
+		// TestStartDoesNotStackWaiters, which now does exactly that).
 		p.mu.Unlock()
-		return fmt.Errorf("%s: already %s", p.cfg.Name, p.state)
+		return fmt.Errorf("%s: already %s", p.cfg.Name, s)
 	}
 	p.userStopped = false
 	p.transitionToStartingLocked()
