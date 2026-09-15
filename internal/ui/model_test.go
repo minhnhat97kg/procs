@@ -344,3 +344,61 @@ func TestSearchMatchesResyncOnRefresh(t *testing.T) {
 		t.Fatalf("matches not resynced to new logLines: %v", m.matches)
 	}
 }
+
+func TestFollowSurvivesSearchResync(t *testing.T) {
+	m, f := newModel("a")
+	f.logs["a"] = []string{"foo", "bar"}
+	m = press(m, eventMsg(proc.Event{Kind: proc.LogLine, Name: "a"}), tickMsg{}, special(tea.KeyEnter), key('/'), key('f'), key('o'), key('o'), special(tea.KeyEnter))
+	if len(m.matches) != 1 || m.follow {
+		t.Fatalf("setup: matches=%v follow=%v (committing a matching search should detach follow)", m.matches, m.follow)
+	}
+	m = press(m, key('f'))
+	if !m.follow {
+		t.Fatal("setup: f should re-enable follow")
+	}
+	// A new matching line arrives (LogLine event); the passive resync inside
+	// refresh() must recompute matches without touching follow or the
+	// viewport (that is jumpToMatch's job, reserved for explicit actions).
+	f.logs["a"] = []string{"foo", "bar", "foo again"}
+	m = press(m, eventMsg(proc.Event{Kind: proc.LogLine, Name: "a"}), tickMsg{})
+	if !m.follow {
+		t.Fatal("follow should survive a passive search resync")
+	}
+	if !m.logs.AtBottom() {
+		t.Fatal("viewport should stay at the bottom while follow is on")
+	}
+	if len(m.matches) != 2 {
+		t.Fatalf("matches should still be recomputed by the resync: %v", m.matches)
+	}
+}
+
+func TestFollowPreservedOnSelectionChangeWithLingeringSearch(t *testing.T) {
+	m, f := newModel("a", "b")
+	f.logs["a"] = []string{"foo", "bar"}
+	m = press(m, eventMsg(proc.Event{Kind: proc.LogLine, Name: "a"}), tickMsg{}, special(tea.KeyEnter), key('/'), key('f'), key('o'), key('o'), special(tea.KeyEnter))
+	if m.follow {
+		t.Fatal("setup: follow should be false after committing a matching search")
+	}
+	// Back to the list, select "b": refresh's selection-change branch sets
+	// follow=true — the lingering "foo" search term must not undo that.
+	m = press(m, special(tea.KeyEsc), key('j'), tickMsg{})
+	if !m.follow {
+		t.Fatal("follow should be true again after selecting a different process")
+	}
+}
+
+func TestCtrlCCancelsConfirmQuit(t *testing.T) {
+	m, _ := newModel("a") // Running
+	m2, cmd := m.Update(key('q'))
+	m = m2.(model)
+	if !m.confirmQuit || cmd != nil {
+		t.Fatal("q should ask for confirmation")
+	}
+	m2, cmd = m.Update(special(tea.KeyCtrlC))
+	if mm := m2.(model); mm.confirmQuit {
+		t.Fatal("ctrl+c should cancel confirmQuit, not re-arm it")
+	}
+	if cmd != nil {
+		t.Fatal("ctrl+c cancelling confirmQuit should not quit")
+	}
+}

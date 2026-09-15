@@ -140,14 +140,15 @@ func (m *model) refresh() {
 	if m.search.Value() != "" {
 		// logLines shifted (ring buffer eviction, new lines) since the last
 		// search: matches are indexes into the old logLines, so they must be
-		// recomputed. Keep the cursor's relative position if it is still a
-		// valid index into the new matches, else runSearch's own reset to 0
-		// stands.
-		prevIdx := m.matchIdx
-		m.runSearch()
-		if prevIdx < len(m.matches) {
-			m.matchIdx = prevIdx
-			m.jumpToMatch()
+		// recomputed. This is a passive resync, not a user-driven jump: it
+		// must NOT call jumpToMatch (which sets follow=false and moves the
+		// viewport) — that would silently steal follow back on every dirty
+		// tick while a search term merely lingers in the box. Keep the old
+		// matchIdx when it is still a valid index into the new matches,
+		// else fall back to 0.
+		m.computeMatches()
+		if m.matchIdx >= len(m.matches) {
+			m.matchIdx = 0
 		}
 	}
 	m.dirty = false
@@ -166,9 +167,12 @@ func (m *model) applyFilter() {
 	}
 }
 
-func (m *model) runSearch() {
+// computeMatches recomputes m.matches against the current logLines for the
+// active search term. Passive: it does not touch m.matchIdx, m.follow, or
+// the viewport — callers decide whether and how to jump.
+func (m *model) computeMatches() {
 	q := strings.ToLower(m.search.Value())
-	m.matches, m.matchIdx = nil, 0
+	m.matches = nil
 	if q == "" {
 		return
 	}
@@ -177,6 +181,14 @@ func (m *model) runSearch() {
 			m.matches = append(m.matches, i)
 		}
 	}
+}
+
+// runSearch is the explicit, user-driven search (committing the search box,
+// or landing on a fresh selection's logs): it resets to the first match and
+// jumps the viewport there, detaching follow.
+func (m *model) runSearch() {
+	m.matchIdx = 0
+	m.computeMatches()
 	m.jumpToMatch()
 }
 
@@ -225,9 +237,23 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m model) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
+	// confirmQuit takes priority even over ctrl+c: a second ctrl+c while the
+	// prompt is up must cancel it like any other non-"y" key, not re-arm it
+	// and swallow the keystroke.
+	if m.confirmQuit {
+		switch k.String() {
+		case "y", "Y", "enter":
+			return m, tea.Quit
+		default:
+			m.confirmQuit = false
+		}
+		return m, nil
+	}
+
 	// ctrl+c always quits (with confirmation if something is running),
-	// overriding any modal input state — it is never a character a textinput
-	// needs, unlike "q" or "esc" which filtering/searching must see first.
+	// overriding any other modal input state — it is never a character a
+	// textinput needs, unlike "q" or "esc" which filtering/searching must
+	// see first.
 	if k.Type == tea.KeyCtrlC {
 		m.filtering, m.searching, m.showHelp = false, false, false
 		if m.anyRunning() {
@@ -237,16 +263,8 @@ func (m model) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, tea.Quit
 	}
 
-	// modal states first
+	// modal states next
 	switch {
-	case m.confirmQuit:
-		switch k.String() {
-		case "y", "Y", "enter":
-			return m, tea.Quit
-		default:
-			m.confirmQuit = false
-		}
-		return m, nil
 	case m.showHelp:
 		m.showHelp = false
 		return m, nil
