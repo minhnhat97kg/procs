@@ -14,8 +14,9 @@ import (
 	gopsproc "github.com/shirou/gopsutil/v4/process"
 )
 
-// sampleInterval is how often a running process's CPU/RSS are refreshed.
-const sampleInterval = time.Second
+// sampleInterval is how often a running process's CPU/RSS are refreshed; a
+// package var (like restartBase) so a test can shrink it.
+var sampleInterval = time.Second
 
 // drainTimeout bounds how long run() waits for the pty-reader goroutine to
 // finish after cmd.Wait() returns. Normally the reader ends on its own once

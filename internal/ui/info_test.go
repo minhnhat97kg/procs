@@ -10,6 +10,40 @@ import (
 	"github.com/nhathuynh/procs/internal/proc"
 )
 
+// TestInfoPIDHidesStaleValueWhenNotRunning: Snapshot keeps the process's raw
+// last-known pid even after it stops (Stop() doesn't zero p.pid), so the
+// Info view showing it verbatim next to "State stopped" reads as if that pid
+// were still meaningful. Only a Running process's pid is real; everything
+// else should read "-".
+func TestInfoPIDHidesStaleValueWhenNotRunning(t *testing.T) {
+	running := proc.Snapshot{State: proc.Running, PID: 4242}
+	if got := formatPID(running); got != "4242" {
+		t.Fatalf("running PID = %q, want 4242", got)
+	}
+	stopped := proc.Snapshot{State: proc.Stopped, PID: 4242} // stale pid from the last run
+	if got := formatPID(stopped); got != "-" {
+		t.Fatalf("stopped PID = %q, want \"-\"", got)
+	}
+}
+
+// TestFormatMBUsesDecimalAndSwitchesToGB: an integer MB truncates anything
+// under 1 MiB to "0 MB", and never shows GB for a large process.
+func TestFormatMBUsesDecimalAndSwitchesToGB(t *testing.T) {
+	cases := []struct {
+		rss  uint64
+		want string
+	}{
+		{512 * 1024, "0.5 MB"},
+		{128 * 1024 * 1024, "128.0 MB"},
+		{1536 * 1024 * 1024, "1.5 GB"},
+	}
+	for _, c := range cases {
+		if got := formatMB(c.rss); got != c.want {
+			t.Fatalf("formatMB(%d) = %q, want %q", c.rss, got, c.want)
+		}
+	}
+}
+
 func TestInfoViewShowsFields(t *testing.T) {
 	full := proc.Snapshot{
 		Name: "api", State: proc.Running, PID: 12043, CPU: 2.3, RSS: 128 * 1024 * 1024,

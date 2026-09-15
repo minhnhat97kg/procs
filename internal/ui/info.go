@@ -50,7 +50,7 @@ func infoListRows(label string, values []string) []string {
 func infoContent(p proc.Snapshot) string {
 	rows := []string{
 		infoRow("State", p.State.String()),
-		infoRow("PID", strconv.Itoa(p.PID)),
+		infoRow("PID", formatPID(p)),
 		infoRow("CPU", fmt.Sprintf("%.1f%%", p.CPU)),
 		infoRow("Memory", formatMB(p.RSS)),
 		infoRow("Uptime", formatUptime(p)),
@@ -85,8 +85,24 @@ func sortedEnv(env map[string]string) []string {
 	return out
 }
 
+// formatPID hides the pid once the process is not running: Snapshot keeps
+// the raw last-known pid even after a stop (it's just never overwritten), so
+// showing it verbatim next to "State stopped" would read as still live.
+func formatPID(p proc.Snapshot) string {
+	if p.State != proc.Running {
+		return "-"
+	}
+	return strconv.Itoa(p.PID)
+}
+
+// formatMB renders RSS with one decimal place (an integer MB truncates
+// anything under 1 MiB to a misleading "0 MB"), switching to GB above 1024MB.
 func formatMB(rss uint64) string {
-	return fmt.Sprintf("%d MB", rss/(1024*1024))
+	mb := float64(rss) / (1024 * 1024)
+	if mb >= 1024 {
+		return fmt.Sprintf("%.1f GB", mb/1024)
+	}
+	return fmt.Sprintf("%.1f MB", mb)
 }
 
 // formatUptime is blank for anything but a currently-running process — a

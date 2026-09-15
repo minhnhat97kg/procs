@@ -343,14 +343,55 @@ func TestSnapshotCarriesMetricsAndConfig(t *testing.T) {
 	waitState(t, p, Stopped, 3*time.Second)
 }
 
-// TestSamplerStopsAfterExit guards against a dead process showing stale CPU
-// or memory: once the run has ended, both must read 0.
+// TestSamplerStopsAfterExit is the only end-to-end coverage the gopsutil
+// integration gets: it guards both that a running process's CPU/RSS actually
+// get sampled (not just left at their zero value) and that a dead process
+// never shows a stale reading afterward. The old version used "true", which
+// exits before sample()'s 1s tick ever fires — CPU/RSS were merely never
+// written, not proven zeroed, so the test could not fail even if the zeroing
+// on exit were removed entirely. sampleInterval is shrunk so a real sample
+// tick fires while the (short-lived, on purpose) process is still running.
 func TestSamplerStopsAfterExit(t *testing.T) {
 	skipOnWindows(t)
-	p := newProcess(Config{Name: "brief", Cmd: "true"}, func(Event) {})
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not on PATH")
+	}
+	old := sampleInterval
+	sampleInterval = 20 * time.Millisecond
+	t.Cleanup(func() { sampleInterval = old })
+
+	// A tight, CPU-bound busy-wait for ~300ms. Written as a wall-clock check
+	// (not an iteration count) so it burns roughly the same real time
+	// regardless of machine speed. Shells optimize a single trailing command
+	// with no pipeline/backgrounding into an exec, not a fork, so this
+	// process keeps run()'s original pid — gopsutil samples the real
+	// workload, not an idle parent shell (see sample()'s pid caveat).
+	burn := `python3 -c "import time
+t = time.time()
+while time.time() - t < 0.3:
+    pass"`
+	p := newProcess(Config{Name: "burn", Cmd: burn}, func(Event) {})
 	_ = p.Start()
+	waitState(t, p, Running, 3*time.Second)
+
+	deadline := time.Now().Add(2 * time.Second)
+	var sawNonZero bool
+	for time.Now().Before(deadline) {
+		s := p.Snapshot()
+		if s.State != Running {
+			break
+		}
+		if s.CPU != 0 || s.RSS != 0 {
+			sawNonZero = true
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !sawNonZero {
+		t.Fatal("CPU/RSS never observed non-zero while the process was running")
+	}
+
 	waitState(t, p, Stopped, 3*time.Second)
-	time.Sleep(50 * time.Millisecond) // short wait; no goroutine counting
 	got := p.Snapshot()
 	if got.CPU != 0 || got.RSS != 0 {
 		t.Fatalf("CPU/RSS not zeroed after exit: %+v", got)
