@@ -345,24 +345,29 @@ func rowText(p proc.Snapshot, prefix string, innerW int, metrics bool) string {
 	return prefix + fmt.Sprintf("%s %s %s %s %s", icon, nameField, stateField, cpu, mem)
 }
 
+// listPanel renders the process list as a scrolling window, not a clip: it
+// shows exactly the rows that fit ([offset, offset+maxRows)), scrolled to
+// keep the cursor inside that window (see clampListOffset), and marks the
+// title with ↑N/↓N when rows are hidden above/below — a list that looks
+// complete but silently isn't was the whole bug (rows past maxRows used to
+// just never render, with no indication anything was missing).
 func (m model) listPanel(w, h int) string {
 	showFilter := m.filtering || m.filter.Value() != ""
 	// Reserve the blank line + filter row (mirrors frame()'s own innerH so
 	// the process rows we emit plus the filter row never exceed it — otherwise
 	// frame()'s lines[:innerH] truncation drops the filter row, which
 	// showFilter added to be seen, rather than a process row).
-	maxRows := max(1, h-2)
-	if showFilter {
-		maxRows -= 2
-	}
+	maxRows := m.listMaxRowsFor(h)
 	innerW := max(1, w-2) // mirrors frame()'s own innerW (see frame()) so the fit check matches what actually gets rendered into
 	metrics := showMetrics(innerW, m.prefixes)
 
+	total := len(m.visible)
+	offset := clampInt(m.listOffset, 0, max(0, total-maxRows))
+	end := min(total, offset+maxRows)
+
 	var b strings.Builder
-	for i, idx := range m.visible {
-		if i >= maxRows {
-			break
-		}
+	for i := offset; i < end; i++ {
+		idx := m.visible[i]
 		p := m.procs[idx]
 		prefix := m.prefixes[i]
 		line := rowText(p, prefix, innerW, metrics)
@@ -377,6 +382,12 @@ func (m model) listPanel(w, h int) string {
 	title := "Processes"
 	if m.filter.Value() != "" {
 		title += " /" + m.filter.Value()
+	}
+	if offset > 0 {
+		title += fmt.Sprintf(" ↑%d", offset)
+	}
+	if end < total {
+		title += fmt.Sprintf(" ↓%d", total-end)
 	}
 	return frame(title, strings.TrimRight(b.String(), "\n"), w, h, m.focus == panelList)
 }

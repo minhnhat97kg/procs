@@ -54,6 +54,12 @@ type model struct {
 	prefixes []string // tree-connector string per row, aligned with visible; "" while filtering
 	cursor   int      // index into visible
 
+	// listOffset is the index into visible of the first rendered row: the
+	// process list scrolls, it does not just clip. Kept in sync with cursor
+	// by clampListOffset, called wherever cursor or visible or the pane size
+	// can change (navigate, rebuildRows, layout).
+	listOffset int
+
 	focus       panel
 	mainView    paneView // Logs, Info, or Metrics, while the main panel holds focus
 	maximize    bool
@@ -247,6 +253,56 @@ func (m *model) rebuildRows() {
 	if m.cursor >= len(m.visible) {
 		m.cursor = max(0, len(m.visible)-1)
 	}
+	m.clampListOffset()
+}
+
+// listPaneHeight is the height View() actually hands listPanel, mirroring
+// its three-way maximize/narrow/two-column branch (see layout()'s own
+// comment on the same duplication) — needed here too so the scroll offset
+// that keeps the cursor visible matches what listPanel will render.
+func (m model) listPaneHeight() int {
+	bodyH := m.h - 1 // footer line
+	switch {
+	case m.maximize, m.w < minTwoColWidth:
+		return bodyH
+	default:
+		return bodyH - 4 // statusH, see View()
+	}
+}
+
+// listMaxRowsFor is the process-row budget for a list pane of height h,
+// after the frame border and (if the filter box is showing) its two lines.
+// Floored at 1: even a one-row (or shorter) pane must still show the
+// cursor's own row.
+func (m model) listMaxRowsFor(h int) int {
+	maxRows := max(1, h-2)
+	if m.filtering || m.filter.Value() != "" {
+		maxRows -= 2
+	}
+	return max(1, maxRows)
+}
+
+// listMaxRows is listMaxRowsFor at the pane height View() will actually use.
+func (m model) listMaxRows() int { return m.listMaxRowsFor(m.listPaneHeight()) }
+
+// clampListOffset keeps listOffset in bounds and keeps cursor inside the
+// visible window, scrolling by the minimum amount needed to do so (not
+// re-centering on every move) — the standard "scroll only when the cursor
+// would leave the window" behaviour.
+func (m *model) clampListOffset() {
+	maxRows := m.listMaxRows()
+	if m.cursor < m.listOffset {
+		m.listOffset = m.cursor
+	}
+	if m.cursor >= m.listOffset+maxRows {
+		m.listOffset = m.cursor - maxRows + 1
+	}
+	if maxOffset := len(m.visible) - maxRows; m.listOffset > maxOffset {
+		m.listOffset = maxOffset
+	}
+	if m.listOffset < 0 {
+		m.listOffset = 0
+	}
 }
 
 // computeMatches recomputes m.matches against the current logLines for the
@@ -307,6 +363,7 @@ func (m *model) layout() {
 		logH--
 	}
 	m.logs.Width, m.logs.Height = max(1, logW), max(1, logH)
+	m.clampListOffset() // the list pane's height may also have changed
 }
 
 // listWidth is the left column width: a third of the screen, at least 28.
@@ -522,6 +579,7 @@ func (m model) navigate(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.cursor = max(0, len(m.visible)-1)
 			m.dirty = true
 		}
+		m.clampListOffset()
 		return m, nil
 	}
 	// logs panel: scrolling detaches follow
