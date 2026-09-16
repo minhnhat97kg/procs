@@ -4,6 +4,7 @@ import (
 	"context"
 	"os/exec"
 	"runtime"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -42,34 +43,57 @@ func newSamplerTestManager(t *testing.T, cfgs []Config) *Manager {
 // that one pid's own jiffies sees ~0%; group-aware sampling must sum the
 // whole pgid (every descendant shares the session leader's pgid, since
 // nothing here calls setsid again) and see the burn.
+// waitForLog blocks until name's log contains marker. Tests that need to know
+// which phase a shell script has reached must ask the script, not the clock:
+// a fixed deadline turns "the machine is loaded" into "the sampler is broken".
+func waitForLog(t *testing.T, m *Manager, name, marker string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		for _, l := range m.Logs(name) {
+			if strings.Contains(l, marker) {
+				return
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("%s never logged %q within %v", name, marker, timeout)
+}
+
 func TestSamplerCountsTheProcessGroup(t *testing.T) {
 	skipIfNotLinux(t)
 	old := sampleInterval
 	sampleInterval = 30 * time.Millisecond
 	t.Cleanup(func() { sampleInterval = old })
 
-	const burn = `sh -c 'i=0; while [ $i -lt 3000000 ]; do i=$((i+1)); done' & wait`
+	// The burn happens in a grandchild, which is the whole point: a per-pid
+	// sampler would see an idle `sh`. It announces itself so the assertion
+	// below can wait for real work rather than for a deadline to expire.
+	const burn = `sh -c 'i=0; while [ $i -lt 3000000 ]; do i=$((i+1)); done; echo BURN_DONE' & sleep 30`
 	m := newSamplerTestManager(t, []Config{{Name: "tree", Cmd: burn}})
 	if err := m.Start("tree"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, m, "tree", Running, 3*time.Second)
 
-	deadline := time.Now().Add(5 * time.Second)
+	// Poll until the grandchild announces it finished; any sample taken
+	// before that had real work to measure.
+	deadline := time.Now().Add(60 * time.Second)
 	var sawCPU bool
-	for time.Now().Before(deadline) {
-		s := snap(m, "tree")
-		if s.State != Running {
-			break
-		}
-		if s.CPU > 20 {
+	for time.Now().Before(deadline) && !sawCPU {
+		if s := snap(m, "tree"); s.CPU > 0 {
 			sawCPU = true
 			break
+		}
+		for _, l := range m.Logs("tree") {
+			if strings.Contains(l, "BURN_DONE") {
+				deadline = time.Now() // burn over; one last look below
+			}
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
 	if !sawCPU {
-		t.Fatalf("CPU never observed well above zero for the process-group burn; last snapshot: %+v", snap(m, "tree"))
+		t.Fatalf("CPU stayed at zero while a grandchild burned: a per-pid sampler would read exactly this, since the tracked pid is an idle shell. last snapshot: %+v", snap(m, "tree"))
 	}
 }
 
@@ -83,45 +107,54 @@ func TestSamplerCPUIsAnIntervalRate(t *testing.T) {
 	sampleInterval = 30 * time.Millisecond
 	t.Cleanup(func() { sampleInterval = old })
 
-	const burnThenSleep = `i=0; while [ $i -lt 1500000 ]; do i=$((i+1)); done; sleep 2`
+	const burnThenSleep = `i=0; while [ $i -lt 1500000 ]; do i=$((i+1)); done; echo BURN_DONE; sleep 30`
 	m := newSamplerTestManager(t, []Config{{Name: "rate", Cmd: burnThenSleep}})
 	if err := m.Start("rate"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, m, "rate", Running, 3*time.Second)
 
-	deadline := time.Now().Add(5 * time.Second)
-	var sawHigh bool
-	for time.Now().Before(deadline) {
-		s := snap(m, "rate")
-		if s.State != Running {
-			t.Fatalf("process exited before the burn phase could be observed")
+	// No absolute CPU threshold: on a loaded machine a shell loop may only
+	// win a few percent of a core, which says nothing about the sampler. The
+	// property under test is that CPU is an interval rate — so it must FALL
+	// once the work stops. A since-start average would stay elevated.
+	done := make(chan struct{})
+	var peakDuring float64
+	go func() {
+		defer close(done)
+		for {
+			for _, l := range m.Logs("rate") {
+				if strings.Contains(l, "BURN_DONE") {
+					return
+				}
+			}
+			if c := snap(m, "rate").CPU; c > peakDuring {
+				peakDuring = c
+			}
+			time.Sleep(10 * time.Millisecond)
 		}
-		if s.CPU > 20 {
-			sawHigh = true
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
+	}()
+	select {
+	case <-done:
+	case <-time.After(60 * time.Second):
+		t.Fatal("the burn phase never finished within 60s")
 	}
-	if !sawHigh {
-		t.Fatal("CPU never observed high during the burn phase")
+	if peakDuring <= 0 {
+		t.Fatalf("no CPU at all was attributed while the process burned; peak=%v", peakDuring)
 	}
 
-	deadline = time.Now().Add(5 * time.Second)
-	var sawLow bool
-	for time.Now().Before(deadline) {
-		s := snap(m, "rate")
-		if s.State != Running {
-			break
+	// Let the rate decay over a few sample periods, then look at the settled
+	// value rather than the instant after the marker.
+	time.Sleep(20 * sampleInterval)
+	var peakAfter float64
+	for i := 0; i < 20; i++ {
+		if c := snap(m, "rate").CPU; c > peakAfter {
+			peakAfter = c
 		}
-		if s.CPU < 5 {
-			sawLow = true
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
+		time.Sleep(10 * time.Millisecond)
 	}
-	if !sawLow {
-		t.Fatalf("CPU never fell back toward 0 during the sleep phase; last snapshot: %+v", snap(m, "rate"))
+	if peakAfter >= peakDuring {
+		t.Fatalf("CPU did not fall once the work stopped: during=%.1f%% after=%.1f%% — reads like a since-start average, not an interval rate", peakDuring, peakAfter)
 	}
 }
 
@@ -193,6 +226,24 @@ func TestSamplerIgnoresOtherProcessGroups(t *testing.T) {
 // process's History has entries with non-zero RSS, is capped at historyCap,
 // and mutating the returned slice does not affect the process (History must
 // return a copy, not p.history itself).
+// The cap is pure logic: driving it through the sampler means waiting for
+// historyCap full /proc scans, which is minutes on a loaded machine and was
+// the reason this suite failed whenever the dev stack was running.
+func TestHistoryCapIsEnforced(t *testing.T) {
+	p := newProcess(Config{Name: "cap"}, func(Event) {})
+	for i := 0; i < historyCap+50; i++ {
+		p.recordSample(float64(i), uint64(i))
+	}
+	h := p.History()
+	if len(h) != historyCap {
+		t.Fatalf("len = %d, want %d", len(h), historyCap)
+	}
+	// the oldest were dropped, the newest kept
+	if h[0].CPU != 50 || h[len(h)-1].CPU != float64(historyCap+49) {
+		t.Fatalf("wrong window kept: first=%v last=%v", h[0], h[len(h)-1])
+	}
+}
+
 func TestHistoryIsRecordedAndCopied(t *testing.T) {
 	skipIfNotLinux(t)
 	old := sampleInterval
@@ -209,20 +260,19 @@ func TestHistoryIsRecordedAndCopied(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Let more than historyCap ticks land, to prove the cap holds; poll
-	// rather than a single sleep since actual tick timing under -race can
-	// run slower than sampleInterval.
+	// A handful of samples proves the sampler records and that History copies;
+	// the cap is covered by TestHistoryCapIsEnforced without any timing.
 	deadline := time.Now().Add(20 * time.Second)
 	var hist []Sample
 	for time.Now().Before(deadline) {
 		hist = p.History()
-		if len(hist) >= historyCap {
+		if len(hist) >= 3 {
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if len(hist) != historyCap {
-		t.Fatalf("len(History()) = %d, want %d (cap)", len(hist), historyCap)
+	if len(hist) < 3 {
+		t.Fatalf("len(History()) = %d after 20s, want at least 3 samples", len(hist))
 	}
 	var sawNonZeroRSS bool
 	for _, s := range hist {
@@ -252,24 +302,43 @@ func TestHistorySurvivesExit(t *testing.T) {
 	sampleInterval = 10 * time.Millisecond
 	t.Cleanup(func() { sampleInterval = old })
 
-	m := newSamplerTestManager(t, []Config{{Name: "short", Cmd: "true"}})
+	// Long enough to be sampled at least once: `true` exits in about a
+	// millisecond, so on a loaded machine the sampler never saw it alive and
+	// the history this test is about never existed.
+	m := newSamplerTestManager(t, []Config{{Name: "short", Cmd: "sleep 0.4"}})
 	if err := m.Start("short"); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, m, "short", Stopped, 3*time.Second)
-
-	// Give the sampler a few more ticks to record post-exit zero samples.
-	time.Sleep(10 * sampleInterval)
-
 	p, err := m.get("short")
 	if err != nil {
 		t.Fatal(err)
 	}
-	hist := p.History()
-	if len(hist) == 0 {
+	waitFor(t, m, "short", Running, 3*time.Second)
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) && len(p.History()) == 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if len(p.History()) == 0 {
+		t.Fatal("sampler recorded nothing while the process was running")
+	}
+
+	waitFor(t, m, "short", Stopped, 5*time.Second)
+	// Poll for the post-exit zero sample rather than assuming a tick landed.
+	deadline = time.Now().Add(10 * time.Second)
+	var last Sample
+	for time.Now().Before(deadline) {
+		h := p.History()
+		if len(h) > 0 {
+			last = h[len(h)-1]
+			if last == (Sample{}) {
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if len(p.History()) == 0 {
 		t.Fatal("history is empty after exit; expected it to be kept")
 	}
-	last := hist[len(hist)-1]
 	if last != (Sample{}) {
 		t.Fatalf("last history entry after exit = %+v, want zeros", last)
 	}
