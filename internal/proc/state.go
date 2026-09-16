@@ -110,6 +110,12 @@ type Snapshot struct {
 	RSS uint64 // bytes
 
 	WaitingOn string // dependency currently blocking a Pending process, "" otherwise
+
+	// RestartAt is when an automatic restart is armed to fire (see
+	// Process.scheduleRestart), so the UI can count the backoff down instead
+	// of showing a dead "failed" row for up to 30s. Zero when no restart is
+	// pending — including after a user Stop, which cancels one.
+	RestartAt time.Time
 	Cmd       string
 	Cwd       string
 	Env       map[string]string // copy of the config's map; UI must not alias config state
