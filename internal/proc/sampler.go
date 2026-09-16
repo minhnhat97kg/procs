@@ -21,6 +21,7 @@ type groupStats struct {
 // procStat is the subset of one process's /proc/[pid]/stat fields the
 // sampler needs.
 type procStat struct {
+	ppid         int
 	pgid         int
 	utime, stime uint64 // clock ticks
 	rssPages     uint64
@@ -50,21 +51,23 @@ func parseProcStat(line string) (procStat, bool) {
 		}
 		return rest[i], true
 	}
+	ppidS, ok0 := field(4)
 	pgidS, ok1 := field(5)
 	utimeS, ok2 := field(14)
 	stimeS, ok3 := field(15)
 	rssS, ok4 := field(24)
-	if !ok1 || !ok2 || !ok3 || !ok4 {
+	if !ok0 || !ok1 || !ok2 || !ok3 || !ok4 {
 		return procStat{}, false
 	}
+	ppid, err0 := strconv.Atoi(ppidS)
 	pgid, err1 := strconv.Atoi(pgidS)
 	utime, err2 := strconv.ParseUint(utimeS, 10, 64)
 	stime, err3 := strconv.ParseUint(stimeS, 10, 64)
 	rss, err4 := strconv.ParseUint(rssS, 10, 64)
-	if err1 != nil || err2 != nil || err3 != nil || err4 != nil {
+	if err0 != nil || err1 != nil || err2 != nil || err3 != nil || err4 != nil {
 		return procStat{}, false
 	}
-	return procStat{pgid: pgid, utime: utime, stime: stime, rssPages: rss}, true
+	return procStat{ppid: ppid, pgid: pgid, utime: utime, stime: stime, rssPages: rss}, true
 }
 
 // sampler is Manager's single per-tick /proc scanner. One pass over /proc

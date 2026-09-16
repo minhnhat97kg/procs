@@ -351,8 +351,10 @@ func TestHistorySurvivesExit(t *testing.T) {
 func TestParseProcStat(t *testing.T) {
 	// Fields 3 (state) through 24 (rss), in order, for a made-up process
 	// with pgid 1200, utime 55, stime 20, rss 42 pages.
+	// Field 4 (ppid) is 1 here, so a parser that mis-indexes after the comm
+	// shows up as a wrong ppid as well as a wrong pgid.
 	const fields = "S 1 1200 1200 0 -1 4194304 10 0 0 0 55 20 0 0 20 0 1 0 999 4096 42"
-	want := procStat{pgid: 1200, utime: 55, stime: 20, rssPages: 42}
+	want := procStat{ppid: 1, pgid: 1200, utime: 55, stime: 20, rssPages: 42}
 
 	tests := []struct {
 		name string
