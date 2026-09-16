@@ -15,16 +15,17 @@ import (
 
 // fakeBackend records calls; no real processes.
 type fakeBackend struct {
-	procs []proc.Snapshot
-	logs  map[string][]string
-	calls []string
-	ch    chan proc.Event
+	procs     []proc.Snapshot
+	logs      map[string][]string
+	histories map[string][]proc.Sample
+	calls     []string
+	ch        chan proc.Event
 
 	stopSleep time.Duration // Stop blocks this long before returning; simulates a slow cascade.
 }
 
 func newFake(names ...string) *fakeBackend {
-	f := &fakeBackend{logs: map[string][]string{}, ch: make(chan proc.Event, 16)}
+	f := &fakeBackend{logs: map[string][]string{}, histories: map[string][]proc.Sample{}, ch: make(chan proc.Event, 16)}
 	for _, n := range names {
 		f.procs = append(f.procs, proc.Snapshot{Name: n, State: proc.Running})
 		f.logs[n] = []string{n + " line 1", n + " line 2"}
@@ -41,6 +42,9 @@ func (f *fakeBackend) List() []proc.Snapshot {
 }
 func (f *fakeBackend) Logs(n string) []string {
 	return append([]string(nil), f.logs[n]...)
+}
+func (f *fakeBackend) History(n string) []proc.Sample {
+	return append([]proc.Sample(nil), f.histories[n]...)
 }
 func (f *fakeBackend) Start(n string) error { f.calls = append(f.calls, "start:"+n); return nil }
 func (f *fakeBackend) Stop(n string) error {

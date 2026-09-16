@@ -64,9 +64,11 @@ func TestInfoViewShowsFields(t *testing.T) {
 	}
 }
 
-// TestViewSwitchesBetweenLogsAndInfo pins the chosen key ("i", not Tab — see
-// report) as the way the main pane's title flips between Logs and Info.
-func TestViewSwitchesBetweenLogsAndInfo(t *testing.T) {
+// TestIKeyCyclesThreeViews pins the chosen key ("i", not Tab — see report) as
+// the way the main pane cycles Logs -> Info -> Metrics -> Logs, asserted on
+// the pane title. Adapted from the old two-state
+// TestViewSwitchesBetweenLogsAndInfo now that "i" cycles through a third view.
+func TestIKeyCyclesThreeViews(t *testing.T) {
 	m, _ := newModel("a")
 	m = press(m, special(tea.KeyEnter)) // focus the main panel
 	v := m.View()
@@ -80,8 +82,13 @@ func TestViewSwitchesBetweenLogsAndInfo(t *testing.T) {
 	}
 	m = press(m, key('i'))
 	v = m.View()
+	if !strings.Contains(v, "Metrics:") {
+		t.Fatalf("expected Metrics title after switching again:\n%s", v)
+	}
+	m = press(m, key('i'))
+	v = m.View()
 	if !strings.Contains(v, "Logs:") {
-		t.Fatalf("expected Logs title after switching back:\n%s", v)
+		t.Fatalf("expected Logs title after cycling back:\n%s", v)
 	}
 }
 

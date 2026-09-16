@@ -14,6 +14,10 @@ var ErrUnknown = errors.New("unknown process")
 type Backend interface {
 	List() []Snapshot
 	Logs(name string) []string
+	// History returns a copy of the named process's sampled CPU/RSS history,
+	// oldest first, for the Metrics view; nil for an unknown process. Kept
+	// off Snapshot deliberately — see Sample's doc comment.
+	History(name string) []Sample
 	Start(name string) error
 	Stop(name string) error
 	Restart(name string) error
@@ -172,6 +176,14 @@ func (m *Manager) Logs(name string) []string {
 		return nil
 	}
 	return p.Logs()
+}
+
+func (m *Manager) History(name string) []Sample {
+	p, err := m.get(name)
+	if err != nil {
+		return nil
+	}
+	return p.History()
 }
 
 // Start brings name up along with every process it (transitively) depends on

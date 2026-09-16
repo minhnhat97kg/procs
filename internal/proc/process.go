@@ -17,6 +17,11 @@ import (
 // sampler.go); a package var (like restartBase) so a test can shrink it.
 var sampleInterval = time.Second
 
+// historyCap bounds Process.history: at the default sampleInterval (1s), 120
+// samples is the last 2 minutes — enough for the Metrics view's trend,
+// small enough to be free to carry per process.
+const historyCap = 120
+
 // drainTimeout bounds how long run() waits for the pty-reader goroutine to
 // finish after cmd.Wait() returns. Normally the reader ends on its own once
 // the last slave fd closes, but an escaped descendant (e.g. a double-forked
@@ -38,14 +43,21 @@ var stableAfter = 10 * time.Second
 type Process struct {
 	cfg Config
 
-	mu          sync.Mutex
-	state       State
-	since       time.Time
-	pid         int
-	exit        int
-	restarts    int
-	cpu         float64   // percent; written by the Manager's sampler (sampler.go), read by Snapshot
-	rss         uint64    // bytes; written by the Manager's sampler (sampler.go), read by Snapshot
+	mu       sync.Mutex
+	state    State
+	since    time.Time
+	pid      int
+	exit     int
+	restarts int
+	cpu      float64 // percent; written by the Manager's sampler (sampler.go), read by Snapshot
+	rss      uint64  // bytes; written by the Manager's sampler (sampler.go), read by Snapshot
+	// history is every sampler tick's (cpu, rss) reading, oldest first,
+	// capped at historyCap — including the zeros written while not running,
+	// so a gap in the trend is visible rather than hidden. It survives both
+	// process exit (kept for the Metrics view to show what it was doing
+	// before it died) and a restart of the same Process (the downtime shows
+	// as zeros). Only ever touched under p.mu, like every other field here.
+	history     []Sample
 	consecutive int       // restarts since the last run that lasted >= stableAfter
 	runStarted  time.Time // set when a run (manual or automatic) begins Starting
 	userStopped bool
@@ -515,6 +527,30 @@ func (p *Process) setWaitingOn(s string) {
 	p.mu.Lock()
 	p.waitingOn = s
 	p.mu.Unlock()
+}
+
+// recordSample is called by the Manager's sampler (sampler.go) every tick,
+// with the same cpu/rss values it writes into p.cpu/p.rss — including the
+// zeros it writes for a process that isn't running, so History shows a gap
+// rather than hiding it. Appending is amortized O(1): the slice is trimmed
+// from the front once it exceeds historyCap rather than copied wholesale.
+func (p *Process) recordSample(cpu float64, rss uint64) {
+	p.mu.Lock()
+	p.cpu, p.rss = cpu, rss
+	p.history = append(p.history, Sample{CPU: cpu, RSS: rss})
+	if len(p.history) > historyCap {
+		p.history = p.history[len(p.history)-historyCap:]
+	}
+	p.mu.Unlock()
+}
+
+// History returns a copy of every sampled (cpu, rss) reading kept for this
+// process, oldest first. The caller's slice shares no backing array with
+// p.history, so mutating it cannot corrupt what a later sample appends.
+func (p *Process) History() []Sample {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]Sample(nil), p.history...)
 }
 
 func (p *Process) Snapshot() Snapshot {

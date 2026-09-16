@@ -107,6 +107,17 @@ type Snapshot struct {
 	Env       map[string]string // copy of the config's map; UI must not alias config state
 }
 
+// Sample is one sampler tick's CPU/RSS reading for a process, kept in its
+// history for Backend.History (see Process.history). Deliberately not part
+// of Snapshot: List() already deep-copies a map and a slice per process and
+// is called up to 20x/sec by the UI, so adding historyCap samples to every
+// Snapshot would multiply that cost for data only the (rarely visible)
+// Metrics view needs.
+type Sample struct {
+	CPU float64
+	RSS uint64
+}
+
 type EventKind int
 
 const (

@@ -143,10 +143,10 @@ func (s *sampler) tick(elapsed time.Duration) {
 		if !live {
 			// Not running, or its pgid has no live members this tick (just
 			// exited, or raced the /proc read) — zero rather than show a
-			// stale reading.
-			p.mu.Lock()
-			p.cpu, p.rss = 0, 0
-			p.mu.Unlock()
+			// stale reading. Still recorded into history: a zero tick is
+			// what makes a gap in the Metrics view's trend visible instead
+			// of silently missing (see Process.history).
+			p.recordSample(0, 0)
 			continue
 		}
 		next[pid] = cur
@@ -158,9 +158,7 @@ func (s *sampler) tick(elapsed time.Duration) {
 				cpu = float64(djiffies) / clockTicks / elapsed.Seconds() * 100
 			}
 		}
-		p.mu.Lock()
-		p.cpu, p.rss = cpu, cur.rss
-		p.mu.Unlock()
+		p.recordSample(cpu, cur.rss)
 	}
 	s.prev = next
 }

@@ -16,6 +16,7 @@ cmd/procs        flags, config discovery, signal handling, headless mode
 type Backend interface {
 	List() []Snapshot
 	Logs(name string) []string
+	History(name string) []Sample
 	Start(name string) error
 	Stop(name string) error
 	Restart(name string) error

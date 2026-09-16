@@ -26,6 +26,7 @@ type paneView int
 const (
 	viewLogs paneView = iota
 	viewInfo
+	viewMetrics
 )
 
 type (
@@ -50,7 +51,7 @@ type model struct {
 	cursor   int      // index into visible
 
 	focus       panel
-	mainView    paneView // Logs or Info, while the main panel holds focus
+	mainView    paneView // Logs, Info, or Metrics, while the main panel holds focus
 	maximize    bool
 	follow      bool
 	dirty       bool
@@ -59,6 +60,12 @@ type model struct {
 	logs     viewport.Model
 	logLines []string // current selection's lines, from the backend on refresh
 	selName  string   // process whose logs are loaded
+
+	// history is the current selection's sampled CPU/RSS history, refreshed
+	// only while the Metrics view is visible (proc.Backend.History is one
+	// more backend call per refresh, not worth paying for every tick when
+	// nobody is looking at it).
+	history []proc.Sample
 
 	filter    textinput.Model
 	filtering bool
@@ -185,6 +192,13 @@ func (m *model) refresh() {
 	} else {
 		m.selName, m.logLines = "", nil
 		m.logs.SetContent("")
+	}
+	if m.mainView == viewMetrics {
+		if sel, ok := m.selected(); ok {
+			m.history = m.be.History(sel.Name)
+		} else {
+			m.history = nil
+		}
 	}
 	if m.search.Value() != "" {
 		// logLines shifted (ring buffer eviction, new lines) since the last
@@ -396,16 +410,20 @@ func (m model) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, m.dispatchAction(k.String(), sel.Name)
 		}
 	case "i":
-		// Only meaningful for the main panel; the list has no Info view of
-		// its own. Tab already means "toggle focus" everywhere (see
+		// Only meaningful for the main panel; the list has no Info/Metrics
+		// view of its own. Tab already means "toggle focus" everywhere (see
 		// TestEnterTabEscSwitchFocus) and overloading it to also mean
 		// "switch view" only while the main panel is focused reads as two
 		// different keys wearing one label, so the view switch gets its own
-		// key instead.
+		// key instead. Cycles Logs -> Info -> Metrics -> Logs.
 		if m.focus == panelLogs {
-			if m.mainView == viewLogs {
+			switch m.mainView {
+			case viewLogs:
 				m.mainView = viewInfo
-			} else {
+			case viewInfo:
+				m.mainView = viewMetrics
+				m.dirty = true // Metrics needs its first History() fetch now that it's visible
+			default:
 				m.mainView = viewLogs
 			}
 		}

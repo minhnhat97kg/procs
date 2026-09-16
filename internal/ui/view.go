@@ -66,14 +66,18 @@ func (m model) View() string {
 }
 
 // mainPanel renders whichever view the main panel currently holds (see
-// paneView): Logs, or Info. Both share the exact w×h the two-column/maximize/
-// narrow branches above compute, so layout() (which only sizes the Logs
-// viewport) does not need to know about Info at all.
+// paneView): Logs, Info, or Metrics. All three share the exact w×h the
+// two-column/maximize/narrow branches above compute, so layout() (which only
+// sizes the Logs viewport) does not need to know about Info or Metrics at all.
 func (m model) mainPanel(w, h int) string {
-	if m.mainView == viewInfo {
+	switch m.mainView {
+	case viewInfo:
 		return m.infoPanel(w, h)
+	case viewMetrics:
+		return m.metricsPanel(w, h)
+	default:
+		return m.logsPanel(w, h)
 	}
-	return m.logsPanel(w, h)
 }
 
 // frame draws a bordered panel of exactly w×h with the title in the top border.
@@ -363,6 +367,8 @@ func (m model) footer() string {
 	case m.focus == panelList:
 		parts = []string{k("⏎", "logs"), k("s", "start"), k("d", "stop"), k("r", "restart"), k("/", "filter")}
 	case m.mainView == viewInfo:
+		parts = []string{k("esc", "back"), k("i", "metrics")}
+	case m.mainView == viewMetrics:
 		parts = []string{k("esc", "back"), k("i", "logs")}
 	default:
 		parts = []string{k("esc", "back"), k("i", "info"), k("f", "follow"), k("/", "search"), k("n/N", "next/prev")}
@@ -380,7 +386,7 @@ func (m model) helpView() string {
 		"j/k ↑/↓      move          Enter/Tab   focus logs",
 		"Esc          back to list  +           maximize panel",
 		"s / d / r    start/stop/restart selected",
-		"i            (main panel) switch Logs/Info view",
+		"i            (main panel) cycle Logs/Info/Metrics view",
 		"f            toggle follow / (list) filter  / (logs) search",
 		"n / N        next/prev match",
 		"q / Ctrl+C   quit (asks if something is running)",

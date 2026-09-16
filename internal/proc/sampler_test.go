@@ -189,6 +189,92 @@ func TestSamplerIgnoresOtherProcessGroups(t *testing.T) {
 	}
 }
 
+// TestHistoryIsRecordedAndCopied: after several sampler ticks a running
+// process's History has entries with non-zero RSS, is capped at historyCap,
+// and mutating the returned slice does not affect the process (History must
+// return a copy, not p.history itself).
+func TestHistoryIsRecordedAndCopied(t *testing.T) {
+	skipIfNotLinux(t)
+	old := sampleInterval
+	sampleInterval = 5 * time.Millisecond
+	t.Cleanup(func() { sampleInterval = old })
+
+	m := newSamplerTestManager(t, []Config{{Name: "hist", Cmd: "sleep 30"}})
+	if err := m.Start("hist"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, m, "hist", Running, 3*time.Second)
+
+	p, err := m.get("hist")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Let more than historyCap ticks land, to prove the cap holds; poll
+	// rather than a single sleep since actual tick timing under -race can
+	// run slower than sampleInterval.
+	deadline := time.Now().Add(20 * time.Second)
+	var hist []Sample
+	for time.Now().Before(deadline) {
+		hist = p.History()
+		if len(hist) >= historyCap {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if len(hist) != historyCap {
+		t.Fatalf("len(History()) = %d, want %d (cap)", len(hist), historyCap)
+	}
+	var sawNonZeroRSS bool
+	for _, s := range hist {
+		if s.RSS > 0 {
+			sawNonZeroRSS = true
+			break
+		}
+	}
+	if !sawNonZeroRSS {
+		t.Fatalf("expected at least one non-zero RSS sample in history: %+v", hist)
+	}
+
+	// Mutate the returned slice; the process's own history must be unaffected.
+	hist[0] = Sample{CPU: 999, RSS: 999}
+	hist2 := p.History()
+	if hist2[0] == (Sample{CPU: 999, RSS: 999}) {
+		t.Fatalf("History() leaked its backing array: mutating the returned slice changed a later call")
+	}
+}
+
+// TestHistorySurvivesExit: after the process exits, its history is still
+// there and its last entries are zeros (the sampler keeps recording zero
+// samples for a no-longer-running process rather than freezing history).
+func TestHistorySurvivesExit(t *testing.T) {
+	skipIfNotLinux(t)
+	old := sampleInterval
+	sampleInterval = 10 * time.Millisecond
+	t.Cleanup(func() { sampleInterval = old })
+
+	m := newSamplerTestManager(t, []Config{{Name: "short", Cmd: "true"}})
+	if err := m.Start("short"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, m, "short", Stopped, 3*time.Second)
+
+	// Give the sampler a few more ticks to record post-exit zero samples.
+	time.Sleep(10 * sampleInterval)
+
+	p, err := m.get("short")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hist := p.History()
+	if len(hist) == 0 {
+		t.Fatal("history is empty after exit; expected it to be kept")
+	}
+	last := hist[len(hist)-1]
+	if last != (Sample{}) {
+		t.Fatalf("last history entry after exit = %+v, want zeros", last)
+	}
+}
+
 // TestParseProcStat is a pure table test: no /proc, no subprocess, runs on
 // every platform. The key edge case is a comm (field 2) containing both a
 // space and parentheses, e.g. from a process that renamed itself — parsing
