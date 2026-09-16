@@ -162,21 +162,43 @@ func frame(title, content string, w, h int, active bool) string {
 	return out
 }
 
+// statusPanel is exactly two content lines (View reserves statusH=4 — two
+// lines plus the border), so the counts all share the second one and a new
+// count must fit there rather than add a row.
 func (m model) statusPanel(w, h int) string {
-	var running, failed int
+	var running, failed, waiting int
 	for _, p := range m.procs {
-		switch p.State {
-		case proc.Running:
+		switch {
+		// "waiting" is checked first and by WaitingOn, not by State: it is
+		// the UI's name for "parked on a dependency", which a Pending
+		// process that simply hasn't been started yet is not.
+		case p.WaitingOn != "":
+			waiting++
+		case p.State == proc.Running:
 			running++
-		case proc.Failed:
+		case p.State == proc.Failed:
 			failed++
 		}
 	}
-	c := fmt.Sprintf("%s · %d procs\n%s · %s",
-		m.configPath, len(m.procs),
-		stateStyle("running").Render(fmt.Sprintf("%d running", running)),
-		stateStyle("failed").Render(fmt.Sprintf("%d failed", failed)))
-	return frame("Status", c, w, h, false)
+	counts := func(long bool) string {
+		labels := [3]string{"run", "fail", "wait"}
+		if long {
+			labels = [3]string{"running", "failed", "waiting"}
+		}
+		parts := []string{
+			stateStyle("running").Render(fmt.Sprintf("%d %s", running, labels[0])),
+			stateStyle("failed").Render(fmt.Sprintf("%d %s", failed, labels[1])),
+			stateStyle("waiting").Render(fmt.Sprintf("%d %s", waiting, labels[2])),
+		}
+		return strings.Join(parts, dimStyle.Render(" · "))
+	}
+	// Prefer the spelled-out labels; fall back to the short ones rather than
+	// letting frame() truncate the waiting count off the end of the line.
+	line := counts(true)
+	if lipgloss.Width(line) > max(1, w-2) {
+		line = counts(false)
+	}
+	return frame("Status", fmt.Sprintf("%s · %d procs\n%s", m.configPath, len(m.procs), line), w, h, false)
 }
 
 // metricsFixedWidth is every column the metrics row spends besides the name:
