@@ -29,10 +29,25 @@ type entry struct {
 	// order preserved through yaml.Node — same trick Load already uses for
 	// the top-level process map — since a Go map decoded directly would
 	// randomise the tree in internal/ui/tree.go between renders.
-	DependsOn   yaml.Node `yaml:"depends_on"`
-	Restart     string    `yaml:"restart"`
-	StopGrace   string    `yaml:"stop_grace"`
-	MaxRestarts int       `yaml:"max_restarts"`
+	DependsOn   yaml.Node   `yaml:"depends_on"`
+	Restart     string      `yaml:"restart"`
+	StopGrace   string      `yaml:"stop_grace"`
+	MaxRestarts int         `yaml:"max_restarts"`
+	Ready       *readyEntry `yaml:"ready"`
+}
+
+// readyEntry is the `ready:` block: exactly one of TCP/HTTP/Exec, plus the
+// shared timing knobs. All durations are Go duration strings, same as
+// stop_grace.
+type readyEntry struct {
+	TCP  string `yaml:"tcp"`
+	HTTP string `yaml:"http"`
+	Exec string `yaml:"exec"`
+
+	InitialDelay string `yaml:"initial_delay"`
+	Period       string `yaml:"period"`
+	Timeout      string `yaml:"timeout"`
+	Failures     int    `yaml:"failures"`
 }
 
 // Find walks upward from start and returns the first procs.yaml found,
@@ -200,7 +215,66 @@ func toConfig(name string, e entry, base string, dotenv map[string]string) (proc
 		return proc.Config{}, fmt.Errorf("max_restarts: must be >= 0, got %d", e.MaxRestarts)
 	}
 	c.MaxRestarts = e.MaxRestarts
+	probe, err := parseReady(e.Ready)
+	if err != nil {
+		return proc.Config{}, err
+	}
+	c.Probe = probe
 	return c, nil
+}
+
+// parseReady turns a `ready:` block into a *proc.Probe. e is nil when the
+// field was omitted, which is fine — a process without one is considered
+// ready the moment it is Running (see proc.Process). Exactly one of
+// tcp/http/exec must be set; internal/config, not proc, owns this check
+// since it is about the shape of the config file, not the domain type.
+func parseReady(e *readyEntry) (*proc.Probe, error) {
+	if e == nil {
+		return nil, nil
+	}
+	var p proc.Probe
+	kinds := 0
+	if e.TCP != "" {
+		kinds++
+		p.Kind, p.Addr = proc.ProbeTCP, e.TCP
+	}
+	if e.HTTP != "" {
+		kinds++
+		p.Kind, p.URL = proc.ProbeHTTP, e.HTTP
+	}
+	if e.Exec != "" {
+		kinds++
+		p.Kind, p.Exec = proc.ProbeExec, e.Exec
+	}
+	if kinds != 1 {
+		return nil, fmt.Errorf("ready: exactly one of tcp, http, exec is required, got %d", kinds)
+	}
+	if e.InitialDelay != "" {
+		d, err := time.ParseDuration(e.InitialDelay)
+		if err != nil {
+			return nil, fmt.Errorf("ready.initial_delay: invalid duration %q", e.InitialDelay)
+		}
+		p.InitialDelay = d
+	}
+	if e.Period != "" {
+		d, err := time.ParseDuration(e.Period)
+		if err != nil || d <= 0 {
+			return nil, fmt.Errorf("ready.period: invalid duration %q", e.Period)
+		}
+		p.Period = d
+	}
+	if e.Timeout != "" {
+		d, err := time.ParseDuration(e.Timeout)
+		if err != nil || d <= 0 {
+			return nil, fmt.Errorf("ready.timeout: invalid duration %q", e.Timeout)
+		}
+		p.Timeout = d
+	}
+	if e.Failures < 0 {
+		return nil, fmt.Errorf("ready.failures: must be >= 0, got %d", e.Failures)
+	}
+	p.Failures = e.Failures
+	return &p, nil
 }
 
 // parseDependsOn accepts either shape of depends_on:
@@ -215,9 +289,10 @@ func toConfig(name string, e entry, base string, dotenv map[string]string) (proc
 // order — internal/ui/tree.go nests a process under DependsOn[0], and a map
 // decoded directly would randomise that between renders.
 //
-// healthy is deliberately not accepted: it needs a readiness probe procs
-// does not have, so a config that names it is rejected here rather than
-// silently treated as one of the three real conditions.
+// healthy is accepted here (the readiness-probe condition), but whether it's
+// actually usable depends on the *target* process having a `ready:` probe —
+// that can't be checked until every entry in the file has been parsed, so
+// it's validated by proc.New instead (reused by load, see toConfig's caller).
 func parseDependsOn(n *yaml.Node) ([]proc.Dependency, error) {
 	switch n.Kind {
 	case 0: // depends_on omitted entirely
@@ -243,10 +318,10 @@ func parseDependsOn(n *yaml.Node) ([]proc.Dependency, error) {
 			cond := proc.DepRunning
 			if v.Condition != "" {
 				switch proc.Condition(v.Condition) {
-				case proc.DepRunning, proc.DepCompleted, proc.DepCompletedSuccessfully:
+				case proc.DepRunning, proc.DepCompleted, proc.DepCompletedSuccessfully, proc.DepHealthy:
 					cond = proc.Condition(v.Condition)
 				default:
-					return nil, fmt.Errorf("depends_on %s: condition must be one of running, completed, completed_successfully", depName)
+					return nil, fmt.Errorf("depends_on %s: condition must be one of running, completed, completed_successfully, healthy", depName)
 				}
 			}
 			deps = append(deps, proc.Dependency{Name: depName, Condition: cond})

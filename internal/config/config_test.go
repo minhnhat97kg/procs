@@ -236,16 +236,98 @@ func TestLoadMissingFileIsPrefixed(t *testing.T) {
 // healthy`, which needs a readiness probe procs does not have. Porting such
 // a config must fail loudly at load, naming the three conditions procs
 // actually supports, rather than silently treating healthy as one of them.
-func TestDependsOnRejectsHealthy(t *testing.T) {
+// TestDependsOnHealthyRequiresProbe: condition: healthy on a dependency with
+// no `ready:` probe would silently mean "running" — rejected at load,
+// naming both processes, instead.
+func TestDependsOnHealthyRequiresProbe(t *testing.T) {
 	p := write(t, t.TempDir(), "a:\n  cmd: x\nb:\n  cmd: y\n  depends_on:\n    a: { condition: healthy }\n")
 	_, err := Load(p)
 	if err == nil {
-		t.Fatal("expected an error for condition: healthy")
+		t.Fatal("expected an error for condition: healthy on a probe-less dependency")
 	}
-	for _, want := range []string{"running", "completed", "completed_successfully"} {
+	for _, want := range []string{"a", "b", "healthy"} {
 		if !strings.Contains(err.Error(), want) {
-			t.Fatalf("error %q does not name valid condition %q", err, want)
+			t.Fatalf("error %q does not mention %q", err, want)
 		}
+	}
+}
+
+// TestDependsOnHealthyAcceptedWithProbe: the same condition works once the
+// dependency has a ready probe.
+func TestDependsOnHealthyAcceptedWithProbe(t *testing.T) {
+	p := write(t, t.TempDir(), "a:\n  cmd: x\n  ready: { tcp: 127.0.0.1:1 }\nb:\n  cmd: y\n  depends_on:\n    a: { condition: healthy }\n")
+	cfgs, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var b proc.Config
+	for _, c := range cfgs {
+		if c.Name == "b" {
+			b = c
+		}
+	}
+	if len(b.DependsOn) != 1 || b.DependsOn[0].Condition != proc.DepHealthy {
+		t.Fatalf("b.DependsOn = %+v, want healthy on a", b.DependsOn)
+	}
+}
+
+// TestReadyBlockParsesEachKind covers the three probe kinds plus their
+// optional timing fields.
+func TestReadyBlockParsesEachKind(t *testing.T) {
+	p := write(t, t.TempDir(), `
+tunnel:
+  cmd: x
+  ready: { tcp: 127.0.0.1:27016 }
+api:
+  cmd: x
+  ready: { http: "http://127.0.0.1:8081/health", period: 5s, initial_delay: 30s }
+weird:
+  cmd: x
+  ready: { exec: "pgrep -f thing", timeout: 3s, failures: 5 }
+`)
+	cfgs, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byName := map[string]proc.Config{}
+	for _, c := range cfgs {
+		byName[c.Name] = c
+	}
+	tunnel := byName["tunnel"]
+	if tunnel.Probe == nil || tunnel.Probe.Kind != proc.ProbeTCP || tunnel.Probe.Addr != "127.0.0.1:27016" {
+		t.Fatalf("tunnel probe = %+v", tunnel.Probe)
+	}
+	api := byName["api"]
+	if api.Probe == nil || api.Probe.Kind != proc.ProbeHTTP || api.Probe.URL != "http://127.0.0.1:8081/health" ||
+		api.Probe.Period != 5*time.Second || api.Probe.InitialDelay != 30*time.Second {
+		t.Fatalf("api probe = %+v", api.Probe)
+	}
+	weird := byName["weird"]
+	if weird.Probe == nil || weird.Probe.Kind != proc.ProbeExec || weird.Probe.Exec != "pgrep -f thing" ||
+		weird.Probe.Timeout != 3*time.Second || weird.Probe.Failures != 5 {
+		t.Fatalf("weird probe = %+v", weird.Probe)
+	}
+}
+
+// TestReadyBlockRejectsBadShapes: no kind, two kinds, and a bad duration each
+// give a clear error naming the field.
+func TestReadyBlockRejectsBadShapes(t *testing.T) {
+	cases := []struct{ name, body, want string }{
+		{"no kind", "a:\n  cmd: x\n  ready: {}\n", "ready"},
+		{"two kinds", "a:\n  cmd: x\n  ready: { tcp: 127.0.0.1:1, http: \"http://x\" }\n", "ready"},
+		{"bad period", "a:\n  cmd: x\n  ready: { tcp: 127.0.0.1:1, period: soon }\n", "ready.period"},
+		{"bad timeout", "a:\n  cmd: x\n  ready: { tcp: 127.0.0.1:1, timeout: soon }\n", "ready.timeout"},
+		{"bad initial_delay", "a:\n  cmd: x\n  ready: { tcp: 127.0.0.1:1, initial_delay: soon }\n", "ready.initial_delay"},
+		{"negative failures", "a:\n  cmd: x\n  ready: { tcp: 127.0.0.1:1, failures: -1 }\n", "ready.failures"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			p := write(t, t.TempDir(), c.body)
+			_, err := Load(p)
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("want %q in error, got %v", c.want, err)
+			}
+		})
 	}
 }
 
