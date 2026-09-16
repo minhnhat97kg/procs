@@ -2,6 +2,7 @@ package proc
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -972,4 +973,47 @@ func waitFor(t *testing.T, m *Manager, name string, want State, timeout time.Dur
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatalf("%s: want %s got %s", name, want, snap(m, name).State)
+}
+
+// TestOnlyVerbsDoNotCascade: the --only family acts on exactly the named
+// process — no dependents stopped, no dependencies started.
+func TestOnlyVerbsDoNotCascade(t *testing.T) {
+	m, err := New([]Config{
+		{Name: "a", Cmd: "sleep 60"},
+		{Name: "b", Cmd: "sleep 60", DependsOn: RunningDeps("a")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = m.StopAll(context.Background())
+		m.Close()
+	}()
+	if err := m.StartAll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, m, "b", Running, 10*time.Second)
+
+	if err := m.StopOnly("a"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, m, "a", Stopped, 10*time.Second)
+	if got := snapshotOf(t, m, "b").State; got != Running {
+		t.Fatalf("StopOnly cascaded to b: %s", got)
+	}
+
+	if err := m.RestartOnly("b"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, m, "b", Running, 10*time.Second)
+	if got := snapshotOf(t, m, "a").State; got != Stopped {
+		t.Fatalf("RestartOnly started dependency a: %s", got)
+	}
+	if got := snapshotOf(t, m, "b").Restarts; got != 1 {
+		t.Fatalf("RestartOnly did not count a restart: %d", got)
+	}
+
+	if err := m.StartOnly("nosuch"); !errors.Is(err, ErrUnknown) {
+		t.Fatalf("StartOnly of an unknown process: %v", err)
+	}
 }

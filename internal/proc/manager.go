@@ -653,3 +653,46 @@ func (m *Manager) emit(e Event) {
 		}
 	}
 }
+
+// StartOnly, StopOnly and RestartOnly are the `--only` forms of Start/Stop/
+// Restart: they act on exactly one process and cascade nowhere. Not part of
+// Backend — the UI has no key for them; only the CLI (and the daemon
+// protocol that carries it) asks for them.
+//
+// They also bypass the depends_on *gate*, not just the cascade: `procs
+// restart --only web` while db is down means "just this one, now", so it
+// spawns immediately rather than parking a waiter on a dependency the user
+// explicitly declined to bring up.
+func (m *Manager) StartOnly(name string) error {
+	p, err := m.get(name)
+	if err != nil {
+		return err
+	}
+	return p.Start()
+}
+
+func (m *Manager) StopOnly(name string) error {
+	p, err := m.get(name)
+	if err != nil {
+		return err
+	}
+	return p.Stop()
+}
+
+// RestartOnly counts a manual restart and re-arms the max_restarts budget,
+// exactly as Restart does for its target — the difference is only the
+// missing cascade.
+func (m *Manager) RestartOnly(name string) error {
+	p, err := m.get(name)
+	if err != nil {
+		return err
+	}
+	if err := p.Stop(); err != nil {
+		return err
+	}
+	p.mu.Lock()
+	p.restarts++
+	p.consecutive = 0
+	p.mu.Unlock()
+	return p.Start()
+}

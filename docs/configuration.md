@@ -300,6 +300,13 @@ back. That is deliberate — otherwise stopping a dependency would fight with th
 An automatic restart (a crash under `on-failure`/`always`) affects only the
 process that crashed. It does not cascade in either direction.
 
+The CLI verbs (`procs start|stop|restart NAME...`) do exactly what the keys
+do. `--only` is the opt-out: it acts on precisely the names you gave, no
+dependents stopped and no dependencies started. It also skips the
+`depends_on` *wait* — `procs restart --only web` while `db` is down means
+"just this one, now", so `web` spawns immediately rather than parking on a
+dependency you declined to bring up.
+
 ## Restart policy
 
 `on-failure` restarts on a non-zero exit, `always` on any exit, `no` never.
@@ -371,6 +378,44 @@ What this means in practice:
   accounting the process-group path has always used, not something specific
   to containers.
 - Non-container commands are entirely unaffected.
+
+## Running in the background {#daemon}
+
+`procs up` is normally the whole stack: manager, children and TUI in one
+process, all of it gone when you close the TUI. `procs up -d` (or
+`--detach`) instead leaves the manager and children running and returns once
+they are reachable, printing where:
+
+```
+$ procs up -d
+procs: daemon running for /home/me/api/procs.yaml
+  socket: /run/user/1000/procs/api-6184a33a3b0c.sock
+  attach: procs attach
+```
+
+| Command | Needs a daemon | Does |
+|---|---|---|
+| `procs up [NAME...]` | no | Today's foreground stack; with names, just those and what they need. With a daemon running, `procs up NAME...` starts those on it instead. |
+| `procs up -d [NAME...]` | must **not** be one | Starts the daemon detached. A second one for the same config is refused. |
+| `procs attach` | yes | The normal TUI over the socket. Quitting it leaves everything running. |
+| `procs start\|stop\|restart NAME...` | yes | Same as the `s`/`d`/`r` keys, cascades included; `--only` opts out. |
+| `procs down` | yes | Stops everything, shuts the daemon down, removes the socket. |
+
+`--no-tui` works with `up` and `attach` alike.
+
+The socket lives in `$XDG_RUNTIME_DIR/procs/` (or `/tmp/procs-$UID/` when
+that is unset), named after the **absolute path** of the config file: one
+daemon per project, so several can run at once and `procs attach` in a
+project directory finds its own. There is no setting for this path.
+
+The directory is created 0700 and the socket 0600, and `procs` refuses a
+socket directory owned by another user — anyone who can connect to that
+socket can run arbitrary commands as you. There is no other authentication,
+so do not relax those modes.
+
+A socket left behind by a daemon that crashed is detected (nothing accepts
+on it) and taken over by the next `procs up -d`. If the daemon dies while
+you are attached, the TUI exits with a message rather than hanging.
 
 ## Settings file (chart setting) {#chart-setting}
 
