@@ -118,16 +118,28 @@ func parseProcStat(line string) (procStat, bool) {
 type sampler struct {
 	m *Manager
 
-	// prev holds the previous tick's totals, keyed by pgid (== a tracked
-	// process's pid). Absent means "no previous sample yet" — either the
-	// sampler just started or the process (re)started since the last tick —
-	// so the first tick after a process starts reports CPU 0 rather than
-	// some since-boot average.
-	prev map[int]groupStats
+	// prev holds the previous tick's totals. Absent means "no previous
+	// sample yet" — the sampler just started, the process (re)started since
+	// the last tick, or attribution moved between the pgid and a conmon
+	// subtree — so that tick reports CPU 0 rather than some since-boot
+	// average or, worse, a whole container lifetime as one interval's work.
+	prev map[statsKey]groupStats
+}
+
+// statsKey identifies a cumulative jiffies counter, which only means
+// anything when differenced against the same counter. container says which
+// source the numbers came from: the tracked pid's process group, or the
+// subtree under its container's conmon. They count entirely different
+// processes from entirely different start times, so a difference across a
+// change of source is meaningless — the key changes and CPU restarts from 0.
+// RSS is a level, not a rate, and is unaffected.
+type statsKey struct {
+	pid       int
+	container bool
 }
 
 func newSampler(m *Manager) *sampler {
-	return &sampler{m: m, prev: map[int]groupStats{}}
+	return &sampler{m: m, prev: map[statsKey]groupStats{}}
 }
 
 // run ticks on sampleInterval until m.closed is closed.
@@ -161,19 +173,20 @@ func (s *sampler) tick(elapsed time.Duration) {
 		return
 	}
 
-	next := make(map[int]groupStats, len(s.prev))
+	next := make(map[statsKey]groupStats, len(s.prev))
 	for _, p := range s.m.procs {
 		p.mu.Lock()
 		pid, running := p.pid, p.state == Running
 		p.mu.Unlock()
 
 		var cur groupStats
-		var live bool
+		var live, container bool
 		if running && pid != 0 {
 			// p.cfg is written once in newProcess and never mutated.
 			if name := commandContainerName(p.cfg.Cmd); name != "" {
 				if cpid, ok := snap.conmon[name]; ok {
 					cur, live = sumSubtree(snap.children, snap.byPid, cpid)
+					container = live
 				}
 			}
 			if !live {
@@ -189,10 +202,11 @@ func (s *sampler) tick(elapsed time.Duration) {
 			p.recordSample(0, 0)
 			continue
 		}
-		next[pid] = cur
+		key := statsKey{pid: pid, container: container}
+		next[key] = cur
 
 		var cpu float64
-		if prev, ok := s.prev[pid]; ok && elapsed > 0 {
+		if prev, ok := s.prev[key]; ok && elapsed > 0 {
 			djiffies := int64(cur.jiffies) - int64(prev.jiffies)
 			if djiffies > 0 {
 				cpu = float64(djiffies) / clockTicks / elapsed.Seconds() * 100
@@ -209,8 +223,25 @@ func (s *sampler) tick(elapsed time.Duration) {
 // rather than a name — podman does not accept such container names, and
 // taking one would attribute a whole container to the wrong process.
 // Returns "" when there is no usable name.
+//
+// A conmon started for a `podman exec` carries the SAME "-n <name>" as the
+// container's own conmon but supervises only the exec'd command, so taking
+// it would read a few MB and 0% CPU instead of the container. Podman
+// implements healthchecks as execs, so on any container with one that is
+// every interval. Such a conmon is rejected here, on "--exec": it is the
+// flag that names the difference directly. The container's conmon is also
+// the only one with "--exit-command" (podman's re-entry to clean up when
+// the container dies), but that is a side effect of its job rather than a
+// statement about execs, and a future podman that stops passing it would
+// silently disable container attribution altogether; a missing "--exec"
+// can at worst restore today's bug.
 func conmonContainerName(cmdline []byte) string {
 	args := strings.Split(strings.TrimRight(string(cmdline), "\x00"), "\x00")
+	for _, a := range args {
+		if a == "--exec" {
+			return ""
+		}
+	}
 	for i, a := range args {
 		if a != "-n" {
 			continue
@@ -250,6 +281,27 @@ func commandContainerName(cmd string) string {
 		}
 	}
 	return ""
+}
+
+// recordConmon records pid as the conmon for the container named in its
+// argv, if any.
+//
+// Two conmons can legitimately claim one name: podman enforces unique names
+// only among existing containers, so a container being recreated can overlap
+// its predecessor for an instant. The walk order is filepath.Glob's
+// lexicographic order over /proc/<pid>/stat, which is neither pid nor start
+// order, so "last one wins" picks an arbitrary one. The rule here is
+// explicit: the highest pid wins, i.e. the most recently started conmon,
+// which during a recreate is the live container rather than the dying one.
+func recordConmon(m map[string]int, cmdline []byte, pid int) {
+	name := conmonContainerName(cmdline)
+	if name == "" {
+		return
+	}
+	if old, ok := m[name]; ok && old > pid {
+		return
+	}
+	m[name] = pid
 }
 
 // sumSubtree sums byPid over every descendant of root, excluding root

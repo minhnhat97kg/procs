@@ -61,9 +61,7 @@ func readProcSnapshot() (procSnapshot, error) {
 			if err != nil {
 				continue // exited mid-pass; skip it silently, as everywhere else
 			}
-			if name := conmonContainerName(cmdline); name != "" {
-				snap.conmon[name] = pid
-			}
+			recordConmon(snap.conmon, cmdline, pid)
 		}
 	}
 	return snap, nil

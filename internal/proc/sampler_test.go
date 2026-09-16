@@ -2,7 +2,9 @@ package proc
 
 import (
 	"context"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync/atomic"
@@ -584,5 +586,160 @@ func TestSamplerAttributesAContainerSubtree(t *testing.T) {
 	}
 	if got.RSS != uint64(3)<<20 {
 		t.Fatalf("plain RSS = %d, want %d: a --name matching no conmon must fall back to the pgid sum", got.RSS, uint64(3)<<20)
+	}
+}
+
+// TestConmonExecIsIgnored: `podman exec` (and therefore every healthcheck,
+// which podman implements as an exec) starts a SECOND conmon carrying the
+// same `-n <name>` as the container's own. Attributing the container to the
+// exec's conmon reads only the exec'd command's tree — RSS collapses to a
+// few MB and CPU to 0 until the exec exits.
+func TestConmonExecIsIgnored(t *testing.T) {
+	argv := func(args ...string) []byte {
+		return []byte(strings.Join(args, "\x00") + "\x00")
+	}
+	// Real argv shapes (podman 5.8.4), trimmed of the noisy paths.
+	container := argv("/usr/bin/conmon", "--api-version", "1", "-c", "620064aac890",
+		"-u", "620064aac890", "-r", "/usr/bin/crun", "-n", "procs-review-ct",
+		"--full-attach", "-l", "journald", "--exit-command", "/usr/bin/podman",
+		"--exit-command-arg", "--root", "--exit-command-arg", "/var/lib/containers/storage")
+	exec := argv("/usr/bin/conmon", "--api-version", "1", "-c", "620064aac890",
+		"-u", "a1b2c3d4e5f6", "-r", "/usr/bin/crun", "-n", "procs-review-ct",
+		"--exec", "--exec-attach", "-l", "journald")
+
+	if got := conmonContainerName(container); got != "procs-review-ct" {
+		t.Fatalf("container conmon: got %q, want %q", got, "procs-review-ct")
+	}
+	if got := conmonContainerName(exec); got != "" {
+		t.Fatalf("exec conmon: got %q, want \"\" — an exec's conmon must not claim the container's name", got)
+	}
+}
+
+// TestRecordConmonPrefersTheNewestPid pins the duplicate-name decision.
+// /proc is walked in filepath.Glob's lexicographic order, which is not pid
+// order, so "last write wins" means "whichever pid sorts last as a string" —
+// nondeterministic from the caller's point of view. Two non-exec conmons
+// with the same name only happen while a container is being recreated, so
+// the newest (highest) pid is the live one; either input order must give it.
+func TestRecordConmonPrefersTheNewestPid(t *testing.T) {
+	argv := func(args ...string) []byte {
+		return []byte(strings.Join(args, "\x00") + "\x00")
+	}
+	old, new_ := argv("conmon", "-n", "dup", "--exit-command", "/usr/bin/podman"),
+		argv("conmon", "-n", "dup", "--exit-command", "/usr/bin/podman")
+
+	for _, tc := range []struct {
+		name  string
+		first []byte
+		fpid  int
+		secnd []byte
+		spid  int
+	}{
+		{"ascending", old, 866965, new_, 999999},
+		{"descending", new_, 999999, old, 866965},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := map[string]int{}
+			recordConmon(m, tc.first, tc.fpid)
+			recordConmon(m, tc.secnd, tc.spid)
+			if m["dup"] != 999999 {
+				t.Fatalf("conmon[dup] = %d, want 999999 (newest pid wins, whatever the walk order)", m["dup"])
+			}
+		})
+	}
+}
+
+// stubPodmanPATH writes a `podman` on a throwaway PATH that just sleeps, so
+// a test can configure a genuinely podman-shaped cmd (fields[0] == podman,
+// "run" present — what commandContainerName now requires) and still have a
+// real, long-lived, idle pid to stand in for the podman client.
+func stubPodmanPATH(t *testing.T) map[string]string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "podman"), []byte("#!/bin/sh\nexec sleep 60\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return map[string]string{"PATH": dir + string(os.PathListSeparator) + os.Getenv("PATH")}
+}
+
+// TestSamplerDoesNotSpikeWhenAttributionSwitches: while `podman run` is
+// still pulling an image there is no conmon, so the tracked process is
+// sampled from its own pgid — the idle client, a handful of jiffies. When
+// conmon finally appears, cur.jiffies becomes the container subtree's
+// cumulative-since-container-start total. Subtracting the client's tiny
+// previous total from it reports the container's whole lifetime as one
+// interval's work: a multi-thousand-percent reading that also poisons the
+// Metrics chart for as long as the history ring holds it.
+//
+// CPU must instead be 0 for the tick the source changes, exactly like the
+// first tick after a start.
+func TestSamplerDoesNotSpikeWhenAttributionSwitches(t *testing.T) {
+	skipIfNotLinux(t)
+	oldInterval := sampleInterval
+	sampleInterval = 20 * time.Millisecond
+	t.Cleanup(func() { sampleInterval = oldInterval })
+
+	const conmonPid, switchAt = 900, 6
+	var ticks atomic.Int64
+	var clientPid atomic.Int64
+	fake := procReader(func() (procSnapshot, error) {
+		n := ticks.Add(1)
+		snap := procSnapshot{
+			groups:   map[int]groupStats{},
+			byPid:    map[int]groupStats{},
+			children: map[int][]int{},
+			conmon:   map[string]int{},
+		}
+		if pid := int(clientPid.Load()); pid != 0 {
+			// The client burns a little while it pulls, then idles.
+			snap.groups[pid] = groupStats{jiffies: 3, rss: 4 << 20}
+		}
+		if n >= switchAt {
+			// The container has been running (elsewhere) for a while: 4000
+			// cumulative jiffies by the time conmon shows up.
+			snap.conmon["mem-api"] = conmonPid
+			snap.children[conmonPid] = []int{901}
+			snap.byPid[901] = groupStats{jiffies: uint64(4000 + (n - switchAt)), rss: 500 << 20}
+		}
+		return snap, nil
+	})
+	oldRead := readProcs.Load()
+	readProcs.Store(&fake)
+	t.Cleanup(func() { readProcs.Store(oldRead) })
+
+	m := newSamplerTestManager(t, []Config{
+		{Name: "api", Cmd: "podman run --rm --name mem-api img", Env: stubPodmanPATH(t)},
+	})
+	if err := m.Start("api"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, m, "api", Running, 5*time.Second)
+	p, err := m.get("api")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.mu.Lock()
+	clientPid.Store(int64(p.pid))
+	p.mu.Unlock()
+
+	// Wait until the switch has happened and a few post-switch ticks landed.
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) && ticks.Load() < switchAt+5 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	var peak float64
+	for _, s := range p.History() {
+		if s.CPU > peak {
+			peak = s.CPU
+		}
+	}
+	// A bound, not a number: whatever the machine, no tracked process can
+	// legitimately exceed a couple of times every core being pinned.
+	limit := 200.0 * float64(runtime.NumCPU())
+	if peak > limit {
+		t.Fatalf("peak CPU %.0f%% exceeds %.0f%% (%d cores): the tick that switched attribution from the pgid to the conmon subtree reported the container's whole cumulative jiffies as one interval's work", peak, limit, runtime.NumCPU())
+	}
+	if snap(m, "api").RSS != 500<<20 {
+		t.Fatalf("RSS = %d, want %d: RSS is a level, not a rate, and must switch immediately", snap(m, "api").RSS, uint64(500)<<20)
 	}
 }
