@@ -414,31 +414,27 @@ func (m model) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, m.dispatchAction(k.String(), sel.Name)
 		}
 	case "1", "2", "3":
-		// Jump straight to a tab; the strip shows all three, so a direct key
-		// beats cycling past the one you do not want.
-		if m.focus == panelLogs {
-			m.mainView = paneView(k.String()[0] - '1')
-			m.dirty = true
-		}
+		// Jump straight to a tab. Deliberately not gated on focus: the strip
+		// is on screen whichever panel is focused, so a key that visibly does
+		// nothing from the list is a trap. Neither digit is bound elsewhere.
+		m.mainView = paneView(k.String()[0] - '1')
+		m.dirty = true
 
 	case "i":
-		// Only meaningful for the main panel; the list has no Info/Metrics
-		// view of its own. Tab already means "toggle focus" everywhere (see
-		// TestEnterTabEscSwitchFocus) and overloading it to also mean
-		// "switch view" only while the main panel is focused reads as two
-		// different keys wearing one label, so the view switch gets its own
-		// key instead. Cycles Logs -> Info -> Metrics -> Logs.
-		if m.focus == panelLogs {
-			switch m.mainView {
-			case viewLogs:
-				m.mainView = viewInfo
-			case viewInfo:
-				m.mainView = viewMetrics
-				m.dirty = true // Metrics needs its first History() fetch now that it's visible
-			default:
-				m.mainView = viewLogs
-			}
+		// Cycles Logs -> Info -> Metrics -> Logs. Like the digits above this
+		// is not gated on focus: the tab strip is visible from the list too,
+		// and a visible control whose key silently does nothing is worse than
+		// no control. Tab keeps meaning "toggle focus" everywhere.
+		switch m.mainView {
+		case viewLogs:
+			m.mainView = viewInfo
+		case viewInfo:
+			m.mainView = viewMetrics
+		default:
+			m.mainView = viewLogs
 		}
+		m.dirty = true
+
 	case "f":
 		if m.focus == panelLogs && m.mainView != viewLogs {
 			break // follow is a Logs-only concept

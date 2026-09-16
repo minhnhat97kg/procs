@@ -122,3 +122,26 @@ func TestNumberKeysJumpToTab(t *testing.T) {
 		}
 	}
 }
+
+// The tab strip is on screen whichever panel is focused, so its keys must work
+// from the list too — a visible control whose key silently does nothing is the
+// trap this closes.
+func TestTabKeysWorkFromTheList(t *testing.T) {
+	m, _ := newModel("a")
+	if m.focus != panelList {
+		t.Fatal("expected the list to start focused")
+	}
+	active := func(v, name string) bool { return strings.Contains(stripANSI(v), "▏"+name+"▕") }
+
+	m = press(m, key('i'))
+	if v := m.View(); !active(v, "Info") {
+		t.Fatalf("i did nothing from the list:\n%s", v)
+	}
+	m = press(m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'3'}})
+	if v := m.View(); !active(v, "Metrics") {
+		t.Fatalf("3 did nothing from the list:\n%s", v)
+	}
+	if m.focus != panelList {
+		t.Fatal("switching tabs must not steal focus from the list")
+	}
+}
