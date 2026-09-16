@@ -56,6 +56,9 @@ func infoContent(p proc.Snapshot) string {
 		infoRow("Restarts", strconv.Itoa(p.Restarts)),
 		infoRow("Exit code", formatExit(p)),
 	}
+	if p.HasProbe {
+		rows = append(rows, infoRow("Health", formatHealth(p)))
+	}
 	if p.WaitingOn != "" {
 		rows = append(rows, infoRow("Waiting on", p.WaitingOn))
 	}
@@ -123,6 +126,19 @@ func formatUptime(p proc.Snapshot) string {
 		return ""
 	}
 	return time.Since(p.Since).Round(time.Second).String()
+}
+
+// formatHealth renders the Health row; only called when p.HasProbe, so there
+// is always something meaningful to say (unlike formatUptime/formatExit,
+// which have a blank/"-" case for "not applicable").
+func formatHealth(p proc.Snapshot) string {
+	if p.Ready {
+		return "ready"
+	}
+	if p.ProbeErr != "" {
+		return "not ready: " + p.ProbeErr
+	}
+	return "not ready"
 }
 
 // formatExit shows "-" for anything short of a terminal state; only Stopped

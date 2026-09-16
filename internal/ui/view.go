@@ -273,9 +273,20 @@ func padCells(s string, n int) string {
 	return s
 }
 
+// rowIcon is stateIcon, except a Running process that has a probe and isn't
+// ready yet renders the half-filled ◐ instead of ● — ready and probe-less
+// both stay ●, since a probe-less process is trivially ready (Ready is
+// always true then; see proc.Snapshot).
+func rowIcon(p proc.Snapshot, full string) string {
+	if p.State == proc.Running && p.HasProbe && !p.Ready {
+		return "◐"
+	}
+	return stateIcon(full)
+}
+
 func rowText(p proc.Snapshot, prefix string, innerW int, metrics bool) string {
 	full := p.State.String()
-	icon := stateStyle(full).Render(stateIcon(full))
+	icon := stateStyle(full).Render(rowIcon(p, full))
 
 	if !metrics {
 		// Narrow pane: the state word is the row's most useful field, so it is

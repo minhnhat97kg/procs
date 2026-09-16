@@ -62,6 +62,29 @@ func TestInfoViewShowsFields(t *testing.T) {
 	if strings.Contains(out, "Env") || strings.Contains(out, "Depends on") {
 		t.Fatalf("empty Env/DependsOn rows should be omitted:\n%s", out)
 	}
+	if strings.Contains(out, "Health") {
+		t.Fatalf("Health row should be absent with no probe:\n%s", out)
+	}
+}
+
+// TestHealthRowOnlyWithProbe: the Health row appears only for a process that
+// has a probe, and shows the last probe error alongside "not ready".
+func TestHealthRowOnlyWithProbe(t *testing.T) {
+	ready := proc.Snapshot{Name: "api", State: proc.Running, Cmd: "x", HasProbe: true, Ready: true}
+	if out := infoContent(ready); !strings.Contains(out, "Health") || !strings.Contains(out, "ready") {
+		t.Fatalf("ready probe: Health row missing or wrong:\n%s", out)
+	}
+
+	notReady := proc.Snapshot{Name: "api", State: proc.Running, Cmd: "x", HasProbe: true, Ready: false, ProbeErr: "status 503"}
+	out := infoContent(notReady)
+	if !strings.Contains(out, "not ready") || !strings.Contains(out, "status 503") {
+		t.Fatalf("not-ready probe: Health row missing error:\n%s", out)
+	}
+
+	noProbe := proc.Snapshot{Name: "api", State: proc.Running, Cmd: "x", HasProbe: false, Ready: true}
+	if out := infoContent(noProbe); strings.Contains(out, "Health") {
+		t.Fatalf("probe-less process should have no Health row:\n%s", out)
+	}
 }
 
 // TestIKeyCyclesThreeViews pins the chosen key ("i", not Tab — see report) as
