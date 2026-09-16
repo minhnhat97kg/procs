@@ -29,9 +29,10 @@ type entry struct {
 	// order preserved through yaml.Node — same trick Load already uses for
 	// the top-level process map — since a Go map decoded directly would
 	// randomise the tree in internal/ui/tree.go between renders.
-	DependsOn yaml.Node `yaml:"depends_on"`
-	Restart   string    `yaml:"restart"`
-	StopGrace string    `yaml:"stop_grace"`
+	DependsOn   yaml.Node `yaml:"depends_on"`
+	Restart     string    `yaml:"restart"`
+	StopGrace   string    `yaml:"stop_grace"`
+	MaxRestarts int       `yaml:"max_restarts"`
 }
 
 // Find walks upward from start and returns the first procs.yaml found,
@@ -163,6 +164,10 @@ func toConfig(name string, e entry, base string) (proc.Config, error) {
 		}
 		c.StopGrace = d
 	}
+	if e.MaxRestarts < 0 {
+		return proc.Config{}, fmt.Errorf("max_restarts: must be >= 0, got %d", e.MaxRestarts)
+	}
+	c.MaxRestarts = e.MaxRestarts
 	return c, nil
 }
 

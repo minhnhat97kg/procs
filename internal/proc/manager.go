@@ -570,6 +570,10 @@ func (m *Manager) Stop(name string) error {
 // If a dependent was already stopped by the user before this call, it comes
 // back up anyway — simpler than tracking who stopped what, and acceptable
 // per the spec.
+//
+// This also re-arms name's max_restarts budget (p.consecutive): the user is
+// explicitly asking for another try, so a process that had already given up
+// automatically retrying gets a fresh count.
 func (m *Manager) Restart(name string) error {
 	p, err := m.get(name)
 	if err != nil {
@@ -581,6 +585,7 @@ func (m *Manager) Restart(name string) error {
 	}
 	p.mu.Lock()
 	p.restarts++
+	p.consecutive = 0
 	p.mu.Unlock()
 
 	m.startSet(set, false)

@@ -38,6 +38,7 @@ on-failure, always`. A bad config exits 2 without opening the TUI.
 | `depends_on` | none | Names (or name: condition map) that gate starting this one. See below. |
 | `restart` | `no` | `no`, `on-failure`, or `always`. |
 | `stop_grace` | `10s` | How long SIGTERM gets before SIGKILL. Any Go duration. |
+| `max_restarts` | `0` (unlimited) | Caps *automatic* restarts under `on-failure`/`always`. |
 
 Unknown keys are rejected: `procs.yaml: api: unknown field "command"`.
 
@@ -158,6 +159,15 @@ process that crashed. It does not cascade in either direction.
 `on-failure` restarts on a non-zero exit, `always` on any exit, `no` never.
 Backoff doubles from 1s and is capped at 30s; a run that lasts 10 seconds is
 considered stable and resets it. The `↻n` on a row is the restart count.
+
+`max_restarts: N` caps how many times a process is restarted *automatically*
+in a row before procs gives up and leaves it in its terminal state (`Failed`,
+typically) rather than retrying forever; a line naming the limit is written
+to the process's own log when it's reached. `0` (the default) is unlimited,
+matching the behaviour before this existed. The same stability rule that
+resets backoff also resets this budget: a run that lasts 10 seconds starts a
+fresh count. A manual `r` restart does not consume the budget and re-arms
+it — the user is explicitly asking for another try.
 
 ## Stopping
 

@@ -28,10 +28,12 @@ const drainTimeout = time.Second
 // can shrink it.
 var restartBase = time.Second
 
-const (
-	backoffCap  = 30 * time.Second // ceiling for the exponential backoff
-	stableAfter = 10 * time.Second // a run lasting this long resets the backoff
-)
+const backoffCap = 30 * time.Second // ceiling for the exponential backoff
+
+// stableAfter is how long a run must last to reset the backoff (and the
+// max_restarts budget); a package var like restartBase so a test can shrink
+// it instead of waiting out the real 10s.
+var stableAfter = 10 * time.Second
 
 type Process struct {
 	cfg Config
@@ -284,9 +286,20 @@ func (p *Process) scheduleRestart(code int) {
 	if stable {
 		p.consecutive = 0
 	}
+	consecutive, maxRestarts := p.consecutive, p.cfg.MaxRestarts
 	p.mu.Unlock()
 
 	if stopped || policy == RestartNo || (policy == RestartOnFailure && code == 0) {
+		return
+	}
+	// max_restarts (0 = unlimited) counts only automatic restarts, via the
+	// same p.consecutive that backoff uses and that stableAfter resets
+	// above — a manual Restart (Manager.Restart) resets it separately, as
+	// the user explicitly asking for another try. The process is left in
+	// whatever terminal state run() already set (Failed, typically); no new
+	// state is invented for "gave up".
+	if maxRestarts > 0 && consecutive >= maxRestarts {
+		p.logf("procs: max_restarts (%d) reached, giving up", maxRestarts)
 		return
 	}
 	delay := p.backoff()

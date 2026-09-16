@@ -106,6 +106,36 @@ func TestRestartIncrementsAndRuns(t *testing.T) {
 	_ = m.Stop("a")
 }
 
+// TestManagerRestartReArmsMaxRestartsBudget: once a process has exhausted
+// its max_restarts budget and given up automatically, a user-initiated
+// Manager.Restart must still work, and must give it a fresh budget rather
+// than immediately re-exhausting.
+func TestManagerRestartReArmsMaxRestartsBudget(t *testing.T) {
+	skipOnWindows(t)
+	old := restartBase
+	restartBase = 10 * time.Millisecond
+	t.Cleanup(func() { restartBase = old })
+
+	m, _ := New([]Config{{Name: "broken", Cmd: "exit 1", Restart: RestartOnFailure, MaxRestarts: 1}})
+	_ = m.Start("broken")
+	waitFor(t, m, "broken", Failed, 3*time.Second)
+	time.Sleep(200 * time.Millisecond) // let the budget really exhaust, not just not-yet-reached
+	if r := snap(m, "broken").Restarts; r != 1 {
+		t.Fatalf("restarts=%d, want exactly 1 before the manual restart", r)
+	}
+
+	if err := m.Restart("broken"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, m, "broken", Failed, 3*time.Second)
+	time.Sleep(200 * time.Millisecond)
+	// The manual restart itself bumps Restarts by 1 (to 2); the budget
+	// being re-armed means one more automatic restart follows it (to 3).
+	if r := snap(m, "broken").Restarts; r != 3 {
+		t.Fatalf("restarts=%d, want 3 (manual restart + one re-armed automatic restart)", r)
+	}
+}
+
 func TestSubscribeReceivesAndDropsWhenSlow(t *testing.T) {
 	skipOnWindows(t)
 	m, _ := New([]Config{{Name: "a", Cmd: "echo x"}})

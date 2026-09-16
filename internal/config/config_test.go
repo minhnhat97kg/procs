@@ -66,6 +66,7 @@ func TestLoadValidation(t *testing.T) {
 		{"cycle", "a:\n  cmd: x\n  depends_on: [b]\nb:\n  cmd: y\n  depends_on: [a]\n", "cycle"},
 		{"not a map", "- a\n- b\n", "top level must be a map"},
 		{"unknown key", "a:\n  cmd: x\n  command: y\n", `a: unknown field "command"`},
+		{"negative max_restarts", "a:\n  cmd: x\n  max_restarts: -1\n", "max_restarts"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -78,6 +79,20 @@ func TestLoadValidation(t *testing.T) {
 				t.Fatalf("error must be prefixed with path: %v", err)
 			}
 		})
+	}
+}
+
+func TestMaxRestartsLoadsAndDefaults(t *testing.T) {
+	p := write(t, t.TempDir(), "a:\n  cmd: x\n  max_restarts: 3\nb:\n  cmd: y\n")
+	cfgs, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfgs[0].MaxRestarts != 3 {
+		t.Fatalf("a.MaxRestarts = %d, want 3", cfgs[0].MaxRestarts)
+	}
+	if cfgs[1].MaxRestarts != 0 {
+		t.Fatalf("b.MaxRestarts = %d, want 0 (default/unlimited)", cfgs[1].MaxRestarts)
 	}
 }
 

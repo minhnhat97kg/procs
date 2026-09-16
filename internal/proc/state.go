@@ -71,6 +71,11 @@ type Config struct {
 	DependsOn []Dependency
 	Restart   RestartPolicy
 	StopGrace time.Duration
+	// MaxRestarts bounds automatic restarts (scheduleRestart), 0 = unlimited.
+	// A user-initiated Restart does not consume this budget and resets it.
+	// The budget itself also resets whenever a run lasts >= stableAfter,
+	// same rule as the backoff reset (see Process.scheduleRestart).
+	MaxRestarts int
 }
 
 // Snapshot is the read-only view handed to the UI.

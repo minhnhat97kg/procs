@@ -241,6 +241,101 @@ func TestBackoffCurve(t *testing.T) {
 	}
 }
 
+// TestMaxRestartsStopsAfterLimit: a permanently broken process with
+// max_restarts: 2 must be automatically restarted exactly twice, then give
+// up and stay Failed, with a line in its own log naming the limit.
+func TestMaxRestartsStopsAfterLimit(t *testing.T) {
+	skipOnWindows(t)
+	old := restartBase
+	restartBase = 10 * time.Millisecond
+	t.Cleanup(func() { restartBase = old })
+
+	p := newProcess(Config{Name: "broken", Cmd: "exit 1", Restart: RestartOnFailure, MaxRestarts: 2}, func(Event) {})
+	_ = p.Start()
+	waitState(t, p, Failed, 3*time.Second)
+
+	// Give any (wrongly) scheduled restarts well past 2 backoff windows to
+	// prove the count really stops at 2, not just hasn't reached 3 yet.
+	time.Sleep(500 * time.Millisecond)
+	if r := p.Snapshot().Restarts; r != 2 {
+		t.Fatalf("restarts=%d, want exactly 2", r)
+	}
+	if s := p.Snapshot().State; s != Failed {
+		t.Fatalf("state=%s, want Failed", s)
+	}
+	found := false
+	for _, l := range p.logs.Lines() {
+		if strings.Contains(l, "max_restarts") && strings.Contains(l, "2") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("log does not name the max_restarts limit: %v", p.logs.Lines())
+	}
+}
+
+// TestMaxRestartsZeroIsUnlimited guards the default: max_restarts: 0 (or
+// unset) must not cap restarts. Bounded by a deadline, not an infinite loop.
+func TestMaxRestartsZeroIsUnlimited(t *testing.T) {
+	skipOnWindows(t)
+	old := restartBase
+	restartBase = 5 * time.Millisecond
+	t.Cleanup(func() { restartBase = old })
+
+	p := newProcess(Config{Name: "loop", Cmd: "exit 1", Restart: RestartOnFailure, MaxRestarts: 0}, func(Event) {})
+	_ = p.Start()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && p.Snapshot().Restarts <= 4 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if r := p.Snapshot().Restarts; r <= 4 {
+		t.Fatalf("restarts=%d, want > 4 (unlimited)", r)
+	}
+	_ = p.Stop()
+}
+
+// TestMaxRestartsBudgetResetsAfterStableRun drives scheduleRestart directly
+// (same trick TestBackoffCurve uses for p.consecutive) to check the exact
+// reset rule without waiting out a real stableAfter in wall-clock time: a
+// run recorded as having lasted >= stableAfter must reset the budget, one
+// that hasn't must not.
+func TestMaxRestartsBudgetResetsAfterStableRun(t *testing.T) {
+	skipOnWindows(t)
+	old := restartBase
+	restartBase = 5 * time.Millisecond
+	t.Cleanup(func() { restartBase = old })
+
+	p := newProcess(Config{Name: "x", Cmd: "true", Restart: RestartAlways, MaxRestarts: 2}, func(Event) {})
+
+	// Budget already exhausted (consecutive == max) by an unstable run: no
+	// restart must happen.
+	p.mu.Lock()
+	p.consecutive = 2
+	p.runStarted = time.Now()
+	p.mu.Unlock()
+	p.scheduleRestart(1)
+	time.Sleep(200 * time.Millisecond)
+	if r := p.Snapshot().Restarts; r != 0 {
+		t.Fatalf("restarted despite an exhausted, unreset budget: restarts=%d", r)
+	}
+
+	// Same exhausted count, but this run lasted >= stableAfter: the budget
+	// must reset and a restart must happen.
+	p.mu.Lock()
+	p.consecutive = 2
+	p.runStarted = time.Now().Add(-stableAfter - time.Millisecond)
+	p.mu.Unlock()
+	p.scheduleRestart(1)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && p.Snapshot().Restarts < 1 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if r := p.Snapshot().Restarts; r < 1 {
+		t.Fatal("stable run did not reset the max_restarts budget")
+	}
+	_ = p.Stop()
+}
+
 func TestAutomaticStartLosesToStop(t *testing.T) {
 	skipOnWindows(t)
 	old := restartBase
