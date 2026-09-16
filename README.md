@@ -20,6 +20,12 @@ procs --no-tui   # merged logs on stdout, Ctrl+C stops everything
 procs ls         # show what would run
 ```
 
+The process list nests each waiting process under the dependency actually
+blocking it right now, and carries its age in the current state, its exit code,
+and a live countdown while it sits in restart backoff. CPU and memory are
+coloured by magnitude, log lines by level (ERROR/FATAL red, WARN yellow), and
+all of it drops back to plain text under `NO_COLOR` or off a TTY.
+
 ## Try it
 
 ```bash

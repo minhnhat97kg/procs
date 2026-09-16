@@ -364,6 +364,12 @@ func rowIcon(p proc.Snapshot, full string) string {
 func rowText(p proc.Snapshot, prefix string, innerW int, metrics bool, now time.Time) string {
 	full := p.State.String()
 	icon := stateStyle(full).Render(rowIcon(p, full))
+	// Dimmed from here on: every width calculation below uses
+	// lipgloss.Width, which ignores escape sequences, so styling the prefix
+	// once up front costs the layout nothing.
+	if prefix != "" {
+		prefix = treeStyle.Render(prefix)
+	}
 
 	if !metrics {
 		// Narrow pane: the state word is the row's most useful field, so it is
@@ -452,8 +458,8 @@ func rowText(p proc.Snapshot, prefix string, innerW int, metrics bool, now time.
 		return prefix + fmt.Sprintf("%s %s %s %s %s", icon, nameField, stateField, ageField,
 			exitStyle(p.Exit).Render(padCells(fmt.Sprintf("exit %d", p.Exit), tailWidth)))
 	}
-	cpu := formatCPUCompact(p.CPU)
-	mem := formatMBCompact(p.RSS)
+	cpu := cpuStyle(p.CPU).Render(formatCPUCompact(p.CPU))
+	mem := memStyle(p.RSS).Render(formatMBCompact(p.RSS))
 	return prefix + fmt.Sprintf("%s %s %s %s %s %s", icon, nameField, stateField, ageField, cpu, mem)
 }
 
@@ -485,7 +491,7 @@ func (m model) listPanel(w, h int) string {
 		prefix := m.prefixes[i]
 		line := rowText(p, prefix, innerW, metrics, now)
 		if i == m.cursor && m.focus == panelList {
-			line = selStyle.Render(stripANSI(line))
+			line = selRowStyle.Render(stripANSI(line))
 		}
 		b.WriteString(line + "\n")
 	}

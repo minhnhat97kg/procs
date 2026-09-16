@@ -197,7 +197,10 @@ func (m *model) refresh() {
 			m.follow = true
 		}
 		m.logLines = lines
-		m.logs.SetContent(strings.Join(lines, "\n"))
+		// logLines stays plain: computeMatches indexes into it, and a
+		// search must not have to see past escape sequences. Only the
+		// viewport gets the coloured copy.
+		m.logs.SetContent(strings.Join(colorLogLines(lines), "\n"))
 		if m.follow {
 			m.logs.GotoBottom()
 		}
