@@ -37,6 +37,35 @@ on-failure, always`. A bad config exits 2 without opening the TUI.
 
 Unknown keys are rejected: `procs.yaml: api: unknown field "command"`.
 
+## Anchors and aliases
+
+YAML anchors/aliases work across the whole file, not just within one entry:
+
+```yaml
+a:
+  cmd: echo a
+  restart: &r on-failure
+b:
+  cmd: echo b
+  restart: *r          # resolves to on-failure
+```
+
+A merge key (`<<`) also works, since it rides on the same alias resolution —
+own keys still win over merged ones:
+
+```yaml
+a: &a
+  cmd: echo a
+  restart: on-failure
+  stop_grace: 5s
+b:
+  cmd: echo b   # kept — own keys beat a merged one for the same field
+  <<: *a        # brings in restart and stop_grace
+```
+
+An alias to an anchor that was never defined anywhere in the file is a load
+error naming the missing anchor.
+
 ## `${VAR}` and `$VAR` are not the same
 
 `${VAR}` is substituted **by procs, when the file loads**, from procs' own

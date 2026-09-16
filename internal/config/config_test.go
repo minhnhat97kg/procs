@@ -186,6 +186,67 @@ app:
 	}
 }
 
+func TestScalarAnchorReusedAcrossEntries(t *testing.T) {
+	p := write(t, t.TempDir(), `
+a:
+  cmd: echo a
+  restart: &r on-failure
+b:
+  cmd: echo b
+  restart: *r
+`)
+	cfgs, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfgs[0].Restart != proc.RestartOnFailure || cfgs[1].Restart != proc.RestartOnFailure {
+		t.Fatalf("alias not resolved: %+v", cfgs)
+	}
+}
+
+// TestMergeKeyFromAnchoredEntry: a process can anchor itself and have a
+// sibling merge its fields in via "<<", overriding just what it wants to
+// change. This is the "bonus" merge-key support riding on resolveAliases —
+// not contorted for, just falls out of inlining aliases before decode.
+func TestMergeKeyFromAnchoredEntry(t *testing.T) {
+	p := write(t, t.TempDir(), `
+a: &a
+  cmd: echo a
+  restart: on-failure
+  stop_grace: 5s
+b:
+  cmd: echo b
+  <<: *a
+`)
+	cfgs, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var b proc.Config
+	for _, c := range cfgs {
+		if c.Name == "b" {
+			b = c
+		}
+	}
+	if b.Cmd != "echo b" {
+		t.Fatalf("own key must win over merged: %+v", b)
+	}
+	if b.Restart != proc.RestartOnFailure || b.StopGrace != 5*time.Second {
+		t.Fatalf("merged fields not applied: %+v", b)
+	}
+}
+
+func TestAliasToUndefinedAnchorErrorsClearly(t *testing.T) {
+	p := write(t, t.TempDir(), "a:\n  cmd: x\n  restart: *nope\n")
+	_, err := Load(p)
+	if err == nil {
+		t.Fatal("expected an error for an alias to an undefined anchor")
+	}
+	if !strings.Contains(err.Error(), "nope") {
+		t.Fatalf("error should name the missing anchor: %v", err)
+	}
+}
+
 func TestFindWalksUpToGitRoot(t *testing.T) {
 	root := t.TempDir()
 	if err := os.Mkdir(filepath.Join(root, ".git"), 0o755); err != nil {

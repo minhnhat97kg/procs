@@ -80,7 +80,14 @@ func Load(path string) ([]proc.Config, error) {
 		return nil, fmt.Errorf("%s: top level must be a map of process name to settings", path)
 	}
 	base := filepath.Dir(path)
-	root := doc.Content[0]
+	// Inline every alias before splitting the document into per-entry
+	// pieces: nodeReader below re-marshals one entry's node in isolation,
+	// and an alias whose anchor was defined in a sibling node has nothing
+	// to resolve against once detached. yaml.v3 already resolved
+	// Node.Alias during the initial parse above; this just bakes that
+	// resolution into the tree instead of leaving it for the re-marshal to
+	// rediscover (and fail to).
+	root := resolveAliases(doc.Content[0])
 	var cfgs []proc.Config
 	for i := 0; i < len(root.Content); i += 2 {
 		name := root.Content[i].Value
@@ -212,6 +219,31 @@ func expandBraced(s string) string {
 }
 
 var bracedVar = regexp.MustCompile(`\$\{[A-Za-z_][A-Za-z0-9_]*\}`)
+
+// resolveAliases returns a copy of n with every AliasNode in the tree
+// replaced by a (recursively resolved) copy of the node it points to.
+// yaml.v3 sets Node.Alias to the target during parsing, so no anchor table
+// needs to be built here — this just walks the tree once and substitutes.
+// An alias to an anchor that was never defined anywhere in the document
+// already fails during the initial yaml.Unmarshal into the Node tree, before
+// this ever runs, so there is nothing for this function to reject.
+func resolveAliases(n *yaml.Node) *yaml.Node {
+	if n == nil {
+		return nil
+	}
+	if n.Kind == yaml.AliasNode {
+		return resolveAliases(n.Alias)
+	}
+	if len(n.Content) == 0 {
+		return n
+	}
+	clone := *n
+	clone.Content = make([]*yaml.Node, len(n.Content))
+	for i, c := range n.Content {
+		clone.Content[i] = resolveAliases(c)
+	}
+	return &clone
+}
 
 // nodeReader re-encodes one mapping node so a strict (KnownFields) decoder can
 // consume it; yaml.v3 has no strict Node.Decode.
