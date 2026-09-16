@@ -336,3 +336,55 @@ func TestStaleSocketTakenOver(t *testing.T) {
 		t.Fatalf("down: %d %s", code, out)
 	}
 }
+
+// TestAttachExitsWhenDaemonDies: the client must notice and exit, not hang
+// or spin. Headless attach stands in for the TUI here — both run off the
+// same context, cancelled by the same Done().
+func TestAttachExitsWhenDaemonDies(t *testing.T) {
+	// A process that keeps talking: the attached client must have *some*
+	// event to print, and one that only fires once would race the subscribe.
+	e := newEnv(t, twoProcs+"noisy:\n  cmd: while :; do echo tick; sleep 0.2; done\n")
+	if code, out := e.run(t, "up", "-d"); code != 0 {
+		t.Fatalf("up -d: %d %s", code, out)
+	}
+	c := e.dial(t)
+	waitState(t, c, "noisy", proc.Running)
+	pid := daemonPID(t, e.sock)
+
+	att := exec.Command(e.bin, "attach", "--no-tui", "-f", e.cfg)
+	att.Env = append(os.Environ(), "XDG_RUNTIME_DIR="+e.runtime)
+	out, err := att.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := att.Start(); err != nil {
+		t.Fatal(err)
+	}
+	// Wait() is called exactly once, by the goroutine at the end; killing is
+	// the only cleanup needed if we bail out before then.
+	defer func() { _ = att.Process.Kill() }()
+	// Wait until it is really attached: it prints a line per event, and
+	// noisy produces one every 200ms.
+	buf := make([]byte, 1)
+	if _, err := out.Read(buf); err != nil {
+		t.Fatalf("attach printed nothing: %v", err)
+	}
+
+	// Stop the children first so a SIGKILLed daemon leaves nothing behind.
+	if err := c.StopAll(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- att.Wait() }()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("attach exited 0 after the daemon was killed; want a failure")
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("attach hung after the daemon died")
+	}
+}
