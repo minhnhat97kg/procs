@@ -451,3 +451,26 @@ web:
 		}
 	}
 }
+
+// A self-referential anchor is something a user can write by accident. It must
+// produce a message, not a stack overflow that kills the process.
+func TestSelfReferentialAnchorIsAnError(t *testing.T) {
+	for name, body := range map[string]string{
+		"direct":   "x-a: &a\n  <<: *a\n  restart: no\napp: { cmd: echo hi, <<: *a }\n",
+		"indirect": "x-a: &a\n  <<: *b\nx-b: &b\n  <<: *a\napp: { cmd: echo hi, <<: *a }\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := write(t, t.TempDir(), body)
+			_, err := Load(p)
+			if err == nil {
+				t.Fatal("want an error, got none")
+			}
+			// The direct case is ours; the indirect one yaml.v3 rejects earlier
+			// as a forward reference. Either is a diagnostic, which is the
+			// point — the failure being fixed here was a stack overflow.
+			if name == "direct" && !strings.Contains(err.Error(), "itself") {
+				t.Fatalf("error should say the anchor refers to itself: %v", err)
+			}
+		})
+	}
+}

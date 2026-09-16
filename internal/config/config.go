@@ -120,7 +120,10 @@ func load(path, envFile string) ([]proc.Config, error) {
 	// Node.Alias during the initial parse above; this just bakes that
 	// resolution into the tree instead of leaving it for the re-marshal to
 	// rediscover (and fail to).
-	root := resolveAliases(doc.Content[0])
+	root, err := resolveAliases(doc.Content[0])
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
 	var cfgs []proc.Config
 	for i := 0; i < len(root.Content); i += 2 {
 		name := root.Content[i].Value
@@ -318,22 +321,44 @@ func parseDotEnv(path string) (map[string]string, error) {
 // An alias to an anchor that was never defined anywhere in the document
 // already fails during the initial yaml.Unmarshal into the Node tree, before
 // this ever runs, so there is nothing for this function to reject.
-func resolveAliases(n *yaml.Node) *yaml.Node {
+func resolveAliases(n *yaml.Node) (*yaml.Node, error) {
+	return resolveNode(n, map[*yaml.Node]bool{})
+}
+
+// resolveNode walks n, replacing alias nodes with a copy of what they point
+// at. `active` holds the anchors currently being expanded on this path: an
+// anchor that (directly or through another anchor) refers to itself would
+// otherwise recurse until the goroutine stack overflows and the process dies
+// — a crash, not a diagnostic, for a file the user wrote.
+func resolveNode(n *yaml.Node, active map[*yaml.Node]bool) (*yaml.Node, error) {
 	if n == nil {
-		return nil
+		return nil, nil
 	}
 	if n.Kind == yaml.AliasNode {
-		return resolveAliases(n.Alias)
+		if n.Alias == nil {
+			return nil, fmt.Errorf("line %d: alias *%s has no anchor", n.Line, n.Value)
+		}
+		if active[n.Alias] {
+			return nil, fmt.Errorf("line %d: anchor &%s refers to itself", n.Line, n.Value)
+		}
+		active[n.Alias] = true
+		out, err := resolveNode(n.Alias, active)
+		delete(active, n.Alias)
+		return out, err
 	}
 	if len(n.Content) == 0 {
-		return n
+		return n, nil
 	}
 	clone := *n
 	clone.Content = make([]*yaml.Node, len(n.Content))
 	for i, c := range n.Content {
-		clone.Content[i] = resolveAliases(c)
+		r, err := resolveNode(c, active)
+		if err != nil {
+			return nil, err
+		}
+		clone.Content[i] = r
 	}
-	return &clone
+	return &clone, nil
 }
 
 // nodeReader re-encodes one mapping node so a strict (KnownFields) decoder can
