@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/nhathuynh/procs/internal/proc"
@@ -179,8 +180,17 @@ func (m model) statusPanel(w, h int) string {
 }
 
 // metricsFixedWidth is every column the metrics row spends besides the name:
-// icon(1) + " "(1) + " "(1) + state(4) + " "(1) + cpu(5) + " "(1) + mem(6).
-const metricsFixedWidth = 20
+// icon(1) + " "(1) + " "(1) + state(4) + " "(1) + age(5) + " "(1) + cpu(5) +
+// " "(1) + mem(6).
+const metricsFixedWidth = 26
+
+// ageWidth is the AGE column: how long the process has been in its current
+// state. Five cells is the widest formatAge can produce before it clamps.
+const ageWidth = 5
+
+// tailWidth is the cpu+" "+mem tail of the row, which the non-running
+// variants (exit code, restart countdown) reuse wholesale.
+const tailWidth = 12
 
 // minNameWidth is the flexible name column's floor: below this, truncation
 // makes it unreadable, and a "no room" table degrades by dropping metrics
@@ -189,7 +199,7 @@ const minNameWidth = 6
 
 // metricsSlack is the extra room (beyond the deepest row's fixed budget)
 // required before the whole table turns metrics on — see showMetrics.
-const metricsSlack = 26
+const metricsSlack = metricsFixedWidth + minNameWidth
 
 // stateAbbrev is the 4-column form shown once metrics are on; "running"
 // abbreviates to "run" (3 chars, %-4s pads it) rather than "runn" so it
@@ -228,6 +238,51 @@ func formatCPUCompact(cpu float64) string {
 func formatMBCompact(rss uint64) string {
 	v, u := mbValue(rss)
 	return fmt.Sprintf("%5.1f%s", v, u)
+}
+
+// formatAge renders how long a process has been in its current state
+// (Snapshot.Since, which proc rewrites on every state change) in at most
+// ageWidth cells: seconds, then minutes, hours, days. A zero Since means the
+// process has never changed state at all, which renders blank rather than
+// "56 years".
+func formatAge(since, now time.Time) string {
+	if since.IsZero() {
+		return ""
+	}
+	d := now.Sub(since)
+	if d < 0 {
+		d = 0
+	}
+	switch {
+	case d < time.Minute:
+		return fmt.Sprintf("%ds", int(d/time.Second))
+	case d < time.Hour:
+		return fmt.Sprintf("%dm", int(d/time.Minute))
+	case d < 24*time.Hour:
+		return fmt.Sprintf("%dh", int(d/time.Hour))
+	default:
+		return fmt.Sprintf("%dd", int(d/(24*time.Hour)))
+	}
+}
+
+// formatBackoff is the time left on an armed automatic restart (see
+// proc.Snapshot.RestartAt), or "" when none is pending. Rounded up, so a
+// 3.0s window counts 3s, 2s, 1s rather than starting at 2s.
+func formatBackoff(p proc.Snapshot, now time.Time) string {
+	if p.RestartAt.IsZero() {
+		return ""
+	}
+	d := p.RestartAt.Sub(now)
+	if d <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("%ds", int((d+time.Second-1)/time.Second))
+}
+
+// exited reports whether p has an exit code worth showing: only the two
+// terminal states carry a real one (mirrors formatExit in info.go).
+func exited(p proc.Snapshot) bool {
+	return p.State == proc.Stopped || p.State == proc.Failed
 }
 
 // maxPrefixWidth is the widest tree-connector prefix among rows, i.e. how
@@ -284,7 +339,7 @@ func rowIcon(p proc.Snapshot, full string) string {
 	return stateIcon(full)
 }
 
-func rowText(p proc.Snapshot, prefix string, innerW int, metrics bool) string {
+func rowText(p proc.Snapshot, prefix string, innerW int, metrics bool, now time.Time) string {
 	full := p.State.String()
 	icon := stateStyle(full).Render(rowIcon(p, full))
 
@@ -305,7 +360,30 @@ func rowText(p proc.Snapshot, prefix string, innerW int, metrics bool) string {
 			return prefix + fmt.Sprintf("%s %s %s%s", icon, padCells(p.Name, n),
 				stateStyle(full).Render("waiting"), dimStyle.Render(blocker))
 		}
+		// A row that is counting down to its own restart says that instead
+		// of the optional fields: it is the only one that changes every
+		// second, and it is what the user is waiting to see.
+		if b := formatBackoff(p, now); b != "" {
+			// Spelled out if it fits, abbreviated if not, dropped only when
+			// even that would eat into the name — same degradation order as
+			// the optional fields below.
+			for _, msg := range []string{" restarting in " + b, " ↻" + b} {
+				if avail-lipgloss.Width(msg) < minNameWidth {
+					continue
+				}
+				n := max(minNameWidth, avail-lipgloss.Width(msg))
+				return prefix + fmt.Sprintf("%s %s %s%s", icon, padCells(p.Name, n),
+					stateStyle(full).Render(full), stateStyle("waiting").Render(msg))
+			}
+		}
 		extra := ""
+		if exited(p) {
+			if e := fmt.Sprintf(" (%d)", p.Exit); avail-lipgloss.Width(e) >= minNameWidth {
+				n := max(minNameWidth, avail-lipgloss.Width(e))
+				return prefix + fmt.Sprintf("%s %s %s%s", icon, padCells(p.Name, n),
+					stateStyle(full).Render(full), exitStyle(p.Exit).Render(e))
+			}
+		}
 		if deps := len(p.DependsOn) - 1; deps > 0 {
 			if e := fmt.Sprintf(" +%d deps", deps); avail-lipgloss.Width(e) >= minNameWidth {
 				extra = e
@@ -329,20 +407,32 @@ func rowText(p proc.Snapshot, prefix string, innerW int, metrics bool) string {
 	}
 	n := max(minNameWidth, innerW-lipgloss.Width(prefix)-metricsFixedWidth)
 	nameField := padCells(name, n)
+	ageField := dimStyle.Render(padCells(formatAge(p.Since, now), ageWidth))
 	// A process parked on a dependency has no meaningful CPU or memory, so the
 	// two metric columns carry what it is actually waiting for instead —
 	// otherwise the row reads "pend 0.0% 0.0M" with no hint of the blocker.
 	// The tree nests it under that same blocker (see buildTree); the row
 	// still spells it out, since the parent row can be scrolled off.
 	if p.State == proc.Pending && p.WaitingOn != "" {
-		stateField := stateStyle(full).Render("wait")
-		blocker := padCells("→"+p.WaitingOn, metricsFixedWidth-8)
-		return prefix + fmt.Sprintf("%s %s %s %s", icon, nameField, stateField, dimStyle.Render(blocker))
+		stateField := stateStyle("waiting").Render("wait")
+		blocker := padCells("→"+p.WaitingOn, tailWidth)
+		return prefix + fmt.Sprintf("%s %s %s %s %s", icon, nameField, stateField, ageField, stateStyle("waiting").Render(blocker))
 	}
 	stateField := stateStyle(full).Render(fmt.Sprintf("%-4s", stateAbbrev[full]))
+	// A process that is not running has no CPU or memory worth a column, so
+	// the tail carries what actually matters about it instead: the countdown
+	// to its own restart if one is armed, else the code it exited with.
+	if b := formatBackoff(p, now); b != "" {
+		return prefix + fmt.Sprintf("%s %s %s %s %s", icon, nameField, stateField, ageField,
+			stateStyle("waiting").Render(padCells("↻ in "+b, tailWidth)))
+	}
+	if exited(p) {
+		return prefix + fmt.Sprintf("%s %s %s %s %s", icon, nameField, stateField, ageField,
+			exitStyle(p.Exit).Render(padCells(fmt.Sprintf("exit %d", p.Exit), tailWidth)))
+	}
 	cpu := formatCPUCompact(p.CPU)
 	mem := formatMBCompact(p.RSS)
-	return prefix + fmt.Sprintf("%s %s %s %s %s", icon, nameField, stateField, cpu, mem)
+	return prefix + fmt.Sprintf("%s %s %s %s %s %s", icon, nameField, stateField, ageField, cpu, mem)
 }
 
 // listPanel renders the process list as a scrolling window, not a clip: it
@@ -361,6 +451,7 @@ func (m model) listPanel(w, h int) string {
 	innerW := max(1, w-2) // mirrors frame()'s own innerW (see frame()) so the fit check matches what actually gets rendered into
 	metrics := showMetrics(innerW, m.prefixes)
 
+	now := time.Now()
 	total := len(m.visible)
 	offset := clampInt(m.listOffset, 0, max(0, total-maxRows))
 	end := min(total, offset+maxRows)
@@ -370,7 +461,7 @@ func (m model) listPanel(w, h int) string {
 		idx := m.visible[i]
 		p := m.procs[idx]
 		prefix := m.prefixes[i]
-		line := rowText(p, prefix, innerW, metrics)
+		line := rowText(p, prefix, innerW, metrics, now)
 		if i == m.cursor && m.focus == panelList {
 			line = selStyle.Render(stripANSI(line))
 		}
