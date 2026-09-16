@@ -448,13 +448,17 @@ func TestCommandContainerName(t *testing.T) {
 		{"absent", "podman run --rm img mvn spring-boot:run", ""},
 		{"--name is the last token", "podman run --rm --name", ""},
 		{"--name= with no value", "podman run --name= img", ""},
-		// Deliberate: the split is plain whitespace, with no shell-quoting
-		// awareness, so a --name inside a quoted argument meant for another
-		// program is picked up. That is harmless — the extracted name simply
-		// fails to match any running conmon and the sampler falls back to
-		// today's pgid sum. Shell-accurate parsing is not worth a quoting
-		// engine here.
-		{"--name inside a quoted argument for something else", `sh -c "echo --name notacontainer"`, "notacontainer"},
+		// A --name meant for some other program is not picked up at all:
+		// the collision that used to be "harmless because it matches no
+		// conmon" is now impossible, since a non-podman command never
+		// consults the conmon map. This is the case that would otherwise
+		// let `myctl --name mem-api watch` report the mem-api container's
+		// CPU and RSS as its own.
+		{"--name for a program that is not podman", `myctl --name mem-api watch`, ""},
+		{"--name inside a quoted argument for something else", `sh -c "echo --name notacontainer"`, ""},
+		{"podman, but not run", "podman logs --name mem-api", ""},
+		{"podman by absolute path", "/usr/bin/podman run --name mem-api img", "mem-api"},
+		{"exec-prefixed, as procs.yaml writes it", "exec podman run --name mem-api img", "mem-api"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -503,7 +507,8 @@ func TestSumSubtreeTerminatesOnACycle(t *testing.T) {
 
 // TestSamplerAttributesAContainerSubtree is the whole feature end to end,
 // with no podman involved: readProcs — the one seam this change introduces,
-// a package-level func value holding the /proc pass — is swapped for a fake
+// a package-level func value each sampler captures at construction — is
+// swapped for a fake
 // that returns a synthetic snapshot. The tracked process is a real, running,
 // idle `sleep`, so everything from Manager.tick down (running/pid checks,
 // prev bookkeeping, recordSample) is the production path; only the /proc
@@ -515,8 +520,8 @@ func TestSamplerAttributesAContainerSubtree(t *testing.T) {
 	skipIfNotLinux(t)
 	oldInterval := sampleInterval
 	sampleInterval = 20 * time.Millisecond
-	oldRead := readProcs.Load()
-	t.Cleanup(func() { sampleInterval = oldInterval; readProcs.Store(oldRead) })
+	oldRead := readProcs
+	t.Cleanup(func() { sampleInterval = oldInterval; readProcs = oldRead })
 
 	const conmonPid = 900
 	var ticks atomic.Int64
@@ -538,11 +543,17 @@ func TestSamplerAttributesAContainerSubtree(t *testing.T) {
 		}
 		return snap, nil
 	})
-	readProcs.Store(&fake)
+	readProcs = fake
 
+	// commandContainerName only looks at commands that really are a podman
+	// run, so a comment mentioning podman no longer suffices: these run a
+	// stub named podman that just sleeps, which is both a genuine
+	// `podman run ... --name X` as far as the parser is concerned and a
+	// real, long-lived process for the Manager to track.
+	env := stubPodmanPATH(t)
 	m := newSamplerTestManager(t, []Config{
-		{Name: "api", Cmd: "sleep 60 # podman run --rm --name mem-api img"},
-		{Name: "plain", Cmd: "sleep 60 # podman run --name absent-container img"},
+		{Name: "api", Cmd: "podman run --rm --name mem-api img", Env: env},
+		{Name: "plain", Cmd: "podman run --name absent-container img", Env: env},
 	})
 	for _, n := range []string{"api", "plain"} {
 		if err := m.Start(n); err != nil {
@@ -703,9 +714,9 @@ func TestSamplerDoesNotSpikeWhenAttributionSwitches(t *testing.T) {
 		}
 		return snap, nil
 	})
-	oldRead := readProcs.Load()
-	readProcs.Store(&fake)
-	t.Cleanup(func() { readProcs.Store(oldRead) })
+	oldRead := readProcs
+	readProcs = fake
+	t.Cleanup(func() { readProcs = oldRead })
 
 	m := newSamplerTestManager(t, []Config{
 		{Name: "api", Cmd: "podman run --rm --name mem-api img", Env: stubPodmanPATH(t)},

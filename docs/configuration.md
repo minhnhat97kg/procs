@@ -282,8 +282,9 @@ group and cgroup, and not even a descendant of the tracked pid.
 `procs` handles this by name. Each sampling pass, it notes every `conmon`
 process (the per-container monitor podman leaves running) and the container
 name in its argv, and looks for `--name X` (or `--name=X`) in the configured
-`cmd`. When the two match, CPU and RSS are the sum over that container's
-process tree instead of the process group.
+`cmd` — but only when that `cmd` is itself a `podman run`. When the two
+match, CPU and RSS are the sum over that container's process tree instead of
+the process group.
 
 What this means in practice:
 
@@ -294,6 +295,22 @@ What this means in practice:
   out what it becomes.
 - **Podman only.** Docker and plain containerd have a different supervisor
   argv shape and are not detected; they fall back to the process group too.
+- **Only `podman run` commands are matched.** `--name` is a common flag, so a
+  command that is not a podman run never consults the container map at all —
+  tracking `myctl --name mem-api watch` alongside the container above reports
+  `myctl`'s own numbers, not the container's.
+- **`podman exec` is ignored.** An exec gets its own `conmon` carrying the
+  same container name, but supervising only the exec'd command. Podman
+  implements healthchecks as execs, so counting one would make a
+  health-checked container's row collapse to a few MB once per interval;
+  `procs` skips any `conmon` started with `--exec`. Where two real containers
+  somehow claim one name (a recreate overlapping its predecessor), the
+  higher pid — the newer container — wins.
+- **RSS is a sum of per-process RSS**, so pages shared between the
+  container's processes are counted once per process. The figure is an
+  over-estimate rather than a cgroup-accurate number. This is the same
+  accounting the process-group path has always used, not something specific
+  to containers.
 - Non-container commands are entirely unaffected.
 
 ## Settings file (chart setting) {#chart-setting}

@@ -1,9 +1,9 @@
 package proc
 
 import (
+	"path"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"time"
 )
 
@@ -44,17 +44,15 @@ type procSnapshot struct {
 // synthetic /proc data. A func value rather than an interface: there is
 // exactly one real implementation per platform and nothing else to vary.
 //
-// It is atomic because several tests in this package intentionally leave a
-// Manager running past their own end, so a swap always races at least one
-// live sampling goroutine; a plain package var trips -race.
+// Each sampler captures it once in newSampler rather than reading this var
+// per tick. Several tests in this package intentionally leave a Manager
+// running past their own end, so a live sampling goroutine outlives the
+// test that swapped this in; capturing at construction means such a
+// goroutine keeps the reader it was built with and can never execute a
+// later test's fake.
 type procReader func() (procSnapshot, error)
 
-var readProcs atomic.Pointer[procReader]
-
-func init() {
-	r := procReader(readProcSnapshot)
-	readProcs.Store(&r)
-}
+var readProcs procReader = readProcSnapshot
 
 // readProcSnapshot is implemented per-platform: sampler_linux.go reads /proc
 // in one pass; sampler_other.go is a no-op (see its comment).
@@ -116,7 +114,8 @@ func parseProcStat(line string) (procStat, bool) {
 // docs/architecture.md's goroutine-ownership invariant). A Process no longer
 // owns any sampling goroutine of its own.
 type sampler struct {
-	m *Manager
+	m    *Manager
+	read procReader
 
 	// prev holds the previous tick's totals. Absent means "no previous
 	// sample yet" — the sampler just started, the process (re)started since
@@ -139,7 +138,7 @@ type statsKey struct {
 }
 
 func newSampler(m *Manager) *sampler {
-	return &sampler{m: m, prev: map[statsKey]groupStats{}}
+	return &sampler{m: m, read: readProcs, prev: map[statsKey]groupStats{}}
 }
 
 // run ticks on sampleInterval until m.closed is closed.
@@ -166,7 +165,7 @@ func (s *sampler) run() {
 // own p.mu, held only across a couple of field reads/writes — never across
 // emit or a channel wait.
 func (s *sampler) tick(elapsed time.Duration) {
-	snap, err := (*readProcs.Load())()
+	snap, err := s.read()
 	if err != nil {
 		// Best-effort: keep last tick's readings rather than zeroing every
 		// tracked process over one transient /proc read error.
@@ -254,16 +253,28 @@ func conmonContainerName(cmdline []byte) string {
 	return ""
 }
 
-// commandContainerName extracts the container name from a configured Cmd:
-// the token after "--name", or the value of "--name=X". The split is plain
-// whitespace with no shell-quoting awareness, so a "--name" buried in a
-// quoted argument for some other program is picked up too; that is harmless,
-// since the name then matches no running conmon and sampling falls back to
-// the pgid sum. Returns "" when there is no "--name" (containers started
-// without one, and every non-container command, land here and keep today's
-// behaviour exactly).
+// commandContainerName extracts the container name from a configured Cmd,
+// but only when the command is actually a `podman run`: the token after
+// "--name", or the value of "--name=X".
+//
+// The podman check is what keeps the name from colliding with an unrelated
+// flag. "--name" is a common option — `myctl --name mem-api watch` tracked
+// alongside `podman run --name mem-api ...` would otherwise resolve to the
+// same conmon and report the container's CPU and RSS for both, permanently.
+// Matching only podman invocations makes that impossible rather than
+// merely unlikely.
+//
+// The split is plain whitespace with no shell-quoting awareness, so a
+// "--name" inside a quoted argument to podman itself is still picked up;
+// that one is a genuine ambiguity no amount of parsing settles, and it at
+// worst names no running container and falls back to the pgid sum.
+// Returns "" for every non-podman command and for containers started
+// without "--name", which keeps today's behaviour exactly.
 func commandContainerName(cmd string) string {
 	fields := strings.Fields(cmd)
+	if !isPodmanRun(fields) {
+		return ""
+	}
 	for i, tok := range fields {
 		var v string
 		switch {
@@ -332,4 +343,25 @@ func sumSubtree(children map[int][]int, byPid map[int]groupStats, root int) (gro
 		stack = append(stack, children[pid]...)
 	}
 	return total, found
+}
+
+// isPodmanRun reports whether fields is a `podman run` invocation: an
+// optional leading "exec" (the shape procs.yaml uses so the container
+// replaces the shell rather than sitting under it), then podman — by
+// basename, so an absolute path works — then "run" somewhere after it.
+// Deliberately syntactic: env-var prefixes, wrappers and pipelines are not
+// podman runs as far as this is concerned, and fall back to the pgid sum.
+func isPodmanRun(fields []string) bool {
+	if len(fields) > 0 && fields[0] == "exec" {
+		fields = fields[1:]
+	}
+	if len(fields) < 2 || path.Base(fields[0]) != "podman" {
+		return false
+	}
+	for _, tok := range fields[1:] {
+		if tok == "run" {
+			return true
+		}
+	}
+	return false
 }
