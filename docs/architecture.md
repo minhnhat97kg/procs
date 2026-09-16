@@ -92,7 +92,15 @@ shape: started only once a run reaches Running, stopped and joined by that
 same `run()` before it returns — unlike the pty drain this is a clean
 stop-and-wait, not a bounded best-effort one, since nothing in a single probe
 check can block past its own `timeout`. `ready` is reset every time a run
-ends, whether that run ever had a probe or not. CPU/RSS sampling is not owned
+ends, whether that run ever had a probe or not. The log-file writer
+(`internal/proc/logfile.go`, present only when `log_location` is set) is the
+third goroutine of this shape: opened by `run()`, closed by the same `run()`
+before it returns, with the pty drain's bounded wait rather than the prober's
+clean join — a write parked on a dead mount must not keep `Stop` from
+returning. Its input channel is deliberately never closed, because the pty
+reader that feeds it is the one goroutine that *can* outlive its run; a send
+to a channel nobody reads is a counted drop, a send on a closed one is a
+panic. CPU/RSS sampling is not owned
 by any one run: it is a single goroutine belonging to `Manager` (see below),
 started in `New` and stopped in `Close` the same way every other
 Manager-owned goroutine is.

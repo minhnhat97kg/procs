@@ -65,6 +65,23 @@ Headless, for CI or a tmux pane:
 
 Run the test suite with `go test -race ./...`.
 
+## Log files
+
+Logs live in an in-memory ring by default and go away with `procs`. Point
+`log_location` at a directory to keep them:
+
+```yaml
+log_location: ./logs      # top level: a directory, one <name>.log per process
+api:
+  cmd: go run ./cmd/api
+  log_location: /var/log/api.log   # per process: an explicit file, wins over the above
+```
+
+Appended (never truncated, so a restart doesn't erase the crash you're
+reading), raw pty bytes including colour, `0600` files in `0700` directories.
+No rotation, no compression, no timestamps, no JSON, no merged file — see
+[docs/configuration.md](docs/configuration.md#log_location).
+
 ## Settings
 
 The Metrics view's CPU/MEM charts are braille area charts by default (4x

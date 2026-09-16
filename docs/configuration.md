@@ -1,6 +1,7 @@
 # Configuration
 
 `procs.yaml` is a map of process name to settings. There is no wrapper key.
+(One top-level key is not a process: `log_location`, below.)
 
 ```yaml
 api:
@@ -40,6 +41,64 @@ on-failure, always`. A bad config exits 2 without opening the TUI.
 | `stop_grace` | `10s` | How long SIGTERM gets before SIGKILL. Any Go duration. |
 | `max_restarts` | `0` (unlimited) | Caps *automatic* restarts under `on-failure`/`always`. |
 | `ready` | none | A readiness probe. See below. |
+| `log_location` | none | A **file** to append this process's output to. Also a top-level key, where it is a **directory**. See below. |
+
+## `log_location`
+
+Logs are in memory by default: a bounded ring per process, gone when `procs`
+exits. `log_location` also writes them to disk.
+
+```yaml
+log_location: ./logs            # top level: a DIRECTORY, one <name>.log per process
+api:
+  cmd: go run ./cmd/api
+  log_location: /var/log/api.log   # per process: a FILE, wins over the directory
+web:
+  cmd: pnpm dev                    # -> ./logs/web.log
+```
+
+- The **top-level** key is a directory; each process gets `<dir>/<name>.log`.
+- A **per-process** key is a file path and overrides the directory for that
+  process. It works with or without a top-level default.
+- Omit both and nothing changes: in-memory ring only, no files, no
+  directories created.
+- Relative paths resolve against the **config file's directory**, exactly
+  like `cwd` — not your shell's cwd, and not the process's `cwd`.
+- `${VAR}` is expanded, `$VAR` is not — the same rule as everywhere else in
+  the file (see above).
+- Directories are created as needed with mode `0700`, files with `0600`. A
+  log holds whatever the process printed, which routinely includes secrets.
+- Getting the two kinds the wrong way round fails at load, not at first
+  write: a top-level `log_location` pointing at an existing file, or a
+  per-process one pointing at an existing directory, is a config error.
+
+What lands in the file:
+
+- **Appended, always.** A restart adds to the file, it never truncates it —
+  otherwise the restart would erase the crash you opened the file to read.
+  Delete or rotate it yourself when you want it gone.
+- **Raw pty bytes**, exactly what the ring and the TUI show: ANSI escapes
+  included, no timestamps, no `[name]` prefixes, no reformatting. `less -R`
+  renders it as the TUI does; pipe through `sed -r 's/\x1b\[[0-9;]*m//g'` if
+  you want it plain.
+- **The process's own output only.** `procs`' own status lines ("restarting
+  in 1s", "max_restarts reached") stay in the TUI.
+
+If the file cannot be opened — permissions, a full disk, a path that isn't
+one — the process still starts and runs normally with the in-memory ring, and
+one line saying why appears in its log. It is not retried per line and not
+repeated.
+
+Writing never blocks the process: lines go to a bounded 1024-line queue
+drained by a separate writer. If output outruns the disk past that, lines are
+dropped rather than stalling the process, and the number dropped is reported
+once, in both the file and the TUI.
+
+**Not provided, deliberately:** rotation by size or age, compression,
+`log_level`, structured/JSON output, timestamp prefixes, and a single merged
+file for every process. A log file here is a plain append-only copy of what
+the process printed; `logrotate`, `multitail` and friends already do the
+rest, and `procs --no-tui > everything.log` is the merged file.
 
 ## Sharing a block
 
