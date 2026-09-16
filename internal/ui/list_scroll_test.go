@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/charmbracelet/lipgloss"
+
 	tea "github.com/charmbracelet/bubbletea"
 )
 
@@ -100,6 +102,52 @@ func TestListScrollHandlesShortPane(t *testing.T) {
 		row := fmt.Sprintf("p%02d", m.cursor)
 		if !strings.Contains(out, row) {
 			t.Fatalf("h=%d: expected the cursor's row %s in a floored-to-1-row pane:\n%s", h, row, out)
+		}
+	}
+}
+
+// TestShortPaneRendersExactlyItsHeight: the user's real pane is 210x9. Every
+// panel must fit the rows layout() reserved for it — the tab strip once ate
+// an unreserved line and silently truncated the search box away. Checked
+// across the modal states that each add a line somewhere (filter box, search
+// box, maximize) and with more processes than can possibly fit.
+func TestShortPaneRendersExactlyItsHeight(t *testing.T) {
+	// h=8 is the floor the two-column layout can honour at all: statusH=4 +
+	// the list frame's own 3-line minimum + the footer. Below that View
+	// already overflowed before any of this, so the range starts there.
+	for _, dims := range [][2]int{{210, 9}, {210, 8}, {120, 9}, {120, 10}, {60, 8}, {59, 8}} {
+		w, h := dims[0], dims[1]
+		for _, mode := range []string{"plain", "filtering", "searching", "maximized"} {
+			m, _ := newModel(namesN(20)...)
+			m = resize(m, w, h)
+			switch mode {
+			case "filtering":
+				m = press(m, key('/'), key('p'))
+			case "searching":
+				m = press(m, special(tea.KeyEnter), key('/'), key('l'))
+			case "maximized":
+				m = press(m, key('+'))
+			}
+			out := m.View()
+			if got := len(strings.Split(out, "\n")); got != h {
+				t.Errorf("%dx%d %s: View is %d lines, want %d:\n%s", w, h, mode, got, h, out)
+			}
+			for i, line := range strings.Split(out, "\n") {
+				if lw := lipgloss.Width(line); lw > w {
+					t.Errorf("%dx%d %s: line %d is %d cells wide", w, h, mode, i, lw)
+				}
+			}
+			// The cursor's own row must survive every one of these.
+			if !strings.Contains(stripANSI(out), fmt.Sprintf("p%02d", m.cursor)) {
+				t.Errorf("%dx%d %s: cursor row p%02d is off-screen:\n%s", w, h, mode, m.cursor, out)
+			}
+			// And so must the box the mode just opened.
+			if mode == "searching" && !strings.Contains(stripANSI(out), "/l") {
+				t.Errorf("%dx%d: the search box was truncated away:\n%s", w, h, out)
+			}
+			if mode == "filtering" && !strings.Contains(stripANSI(out), "/p") {
+				t.Errorf("%dx%d: the filter box was truncated away:\n%s", w, h, out)
+			}
 		}
 	}
 }

@@ -504,3 +504,37 @@ func TestDotEnvReachesChildAndPrecedence(t *testing.T) {
 		}
 	}
 }
+
+// TestRestartAtReportsBackoffDeadline: while a failed process is parked in
+// its restart backoff, Snapshot carries the deadline the restart is armed
+// for, and a user Stop (which cancels that restart) clears it again.
+func TestRestartAtReportsBackoffDeadline(t *testing.T) {
+	skipOnWindows(t)
+	old := restartBase
+	restartBase = 500 * time.Millisecond
+	t.Cleanup(func() { restartBase = old })
+
+	p := newProcess(Config{Name: "flaky", Cmd: "exit 1", Restart: RestartOnFailure}, func(Event) {})
+	_ = p.Start()
+	waitState(t, p, Failed, 3*time.Second)
+
+	var at time.Time
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if at = p.Snapshot().RestartAt; !at.IsZero() {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if at.IsZero() {
+		t.Fatal("RestartAt still zero while a restart is armed")
+	}
+	if d := time.Until(at); d <= 0 || d > restartBase {
+		t.Fatalf("RestartAt is %v away, want within (0, %v]", d, restartBase)
+	}
+
+	_ = p.Stop()
+	if got := p.Snapshot().RestartAt; !got.IsZero() {
+		t.Fatalf("RestartAt = %v after Stop, want zero (the restart was cancelled)", got)
+	}
+}

@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 
@@ -251,5 +252,82 @@ func TestSelectedNestedRowShowsConnector(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("web row not found in rendered panel:\n%s", out)
+	}
+}
+
+// blockedFixture: web depends on [api, cache] so its static parent is api,
+// and cache is a second, later dependency. Only WaitingOn varies.
+func blockedFixture(waitingOn string) []proc.Snapshot {
+	procs := []proc.Snapshot{
+		snap("db"),
+		snap("api", "db"),
+		snap("cache"),
+		snap("web", "api", "cache"),
+	}
+	if waitingOn != "" {
+		procs[3].State, procs[3].WaitingOn = proc.Pending, waitingOn
+	}
+	return procs
+}
+
+// parentOf returns the name of the row above `name` that the tree drew it
+// under, i.e. the nearest preceding row with a strictly shallower prefix.
+func parentOf(t *testing.T, procs []proc.Snapshot, visible []int, prefixes []string, name string) string {
+	t.Helper()
+	row := -1
+	for i, idx := range visible {
+		if procs[idx].Name == name {
+			row = i
+		}
+	}
+	if row < 0 {
+		t.Fatalf("%q not in the tree", name)
+	}
+	if prefixes[row] == "" {
+		return "" // a root
+	}
+	for i := row - 1; i >= 0; i-- {
+		if lipgloss.Width(prefixes[i]) < lipgloss.Width(prefixes[row]) {
+			return procs[visible[i]].Name
+		}
+	}
+	return ""
+}
+
+// TestTreeNestsUnderBlockingDependency: a waiting process hangs off whatever
+// is actually holding it up right now, not its first static dependency.
+func TestTreeNestsUnderBlockingDependency(t *testing.T) {
+	procs := blockedFixture("cache")
+	visible, prefixes := buildTree(procs)
+	if got := parentOf(t, procs, visible, prefixes, "web"); got != "cache" {
+		t.Fatalf("web nested under %q, want the blocking dependency %q", got, "cache")
+	}
+	if len(visible) != len(procs) {
+		t.Fatalf("visible has %d rows, want %d (every process must appear once)", len(visible), len(procs))
+	}
+}
+
+// TestTreeFallsBackToStaticShape: nothing blocking (or a blocker naming a
+// process that isn't in the list) keeps the depends_on[0] shape.
+func TestTreeFallsBackToStaticShape(t *testing.T) {
+	for _, waitingOn := range []string{"", "ghost"} {
+		procs := blockedFixture(waitingOn)
+		visible, prefixes := buildTree(procs)
+		if got := parentOf(t, procs, visible, prefixes, "web"); got != "api" {
+			t.Fatalf("waitingOn=%q: web nested under %q, want the static parent %q", waitingOn, got, "api")
+		}
+	}
+}
+
+// TestTreeShapeIsStableAcrossTicks: the same snapshot set must produce the
+// identical tree every time — a shape that flickers between ticks is unusable.
+func TestTreeShapeIsStableAcrossTicks(t *testing.T) {
+	procs := blockedFixture("cache")
+	v1, p1 := buildTree(procs)
+	for i := 0; i < 5; i++ {
+		v2, p2 := buildTree(procs)
+		if !reflect.DeepEqual(v1, v2) || !reflect.DeepEqual(p1, p2) {
+			t.Fatalf("tick %d differs:\n%v %q\n%v %q", i, v1, p1, v2, p2)
+		}
 	}
 }

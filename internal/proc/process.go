@@ -58,6 +58,7 @@ type Process struct {
 	// before it died) and a restart of the same Process (the downtime shows
 	// as zeros). Only ever touched under p.mu, like every other field here.
 	history     []Sample
+	restartAt   time.Time // deadline of an armed automatic restart, zero when none; see scheduleRestart
 	consecutive int       // restarts since the last run that lasted >= stableAfter
 	runStarted  time.Time // set when a run (manual or automatic) begins Starting
 	userStopped bool
@@ -397,7 +398,13 @@ func (p *Process) scheduleRestart(code int) {
 	}
 	delay := p.backoff()
 	p.logf("procs: restarting in %s", delay)
+	p.mu.Lock()
+	p.restartAt = time.Now().Add(delay)
+	p.mu.Unlock()
 	time.AfterFunc(delay, func() {
+		p.mu.Lock()
+		p.restartAt = time.Time{}
+		p.mu.Unlock()
 		if p.startIfNotStopped() {
 			p.mu.Lock()
 			p.restarts++
@@ -433,6 +440,9 @@ func (p *Process) Stop() error {
 	// a run ending and its pending backoff timer firing would be a silent
 	// no-op and the restart loop would continue regardless.
 	p.userStopped = true
+	// ...which also means any armed restart will refuse to fire, so the
+	// deadline the UI counts down is no longer real.
+	p.restartAt = time.Time{}
 	if p.state != Running && p.state != Starting {
 		done := p.done
 		p.mu.Unlock()
@@ -662,6 +672,7 @@ func (p *Process) Snapshot() Snapshot {
 		RSS:       p.rss,
 		Cmd:       p.cfg.Cmd,
 		WaitingOn: p.waitingOn,
+		RestartAt: p.restartAt,
 		Cwd:       p.cfg.Cwd,
 		Env:       env,
 		HasProbe:  p.cfg.Probe != nil,
