@@ -400,3 +400,100 @@ func TestParseProcStat(t *testing.T) {
 		})
 	}
 }
+
+// TestConmonContainerName covers the argv shape conmon is actually started
+// with: NUL-separated, with the container name as the argument after a
+// standalone "-n".
+func TestConmonContainerName(t *testing.T) {
+	argv := func(args ...string) []byte {
+		return []byte(strings.Join(args, "\x00") + "\x00")
+	}
+	tests := []struct {
+		name    string
+		cmdline []byte
+		want    string
+	}{
+		{
+			name:    "real conmon argv",
+			cmdline: argv("/nix/store/x/bin/conmon", "--api-version", "1", "-c", "620064aac890", "-u", "620064aac890", "-n", "mem-api"),
+			want:    "mem-api",
+		},
+		{"-n is the last arg", argv("conmon", "-c", "abc", "-n"), ""},
+		{"no -n at all", argv("conmon", "-c", "abc", "--name-ish", "nope"), ""},
+		{"value looks like a flag", argv("conmon", "-n", "--api-version", "1"), ""},
+		{"empty cmdline", nil, ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := conmonContainerName(tc.cmdline); got != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestCommandContainerName covers pulling the container name out of a
+// configured Cmd string.
+func TestCommandContainerName(t *testing.T) {
+	tests := []struct {
+		name string
+		cmd  string
+		want string
+	}{
+		{"space form", "exec podman run --rm --name mem-api --network host img mvn", "mem-api"},
+		{"equals form", "podman run --name=mem-api img", "mem-api"},
+		{"absent", "podman run --rm img mvn spring-boot:run", ""},
+		{"--name is the last token", "podman run --rm --name", ""},
+		{"--name= with no value", "podman run --name= img", ""},
+		// Deliberate: the split is plain whitespace, with no shell-quoting
+		// awareness, so a --name inside a quoted argument meant for another
+		// program is picked up. That is harmless — the extracted name simply
+		// fails to match any running conmon and the sampler falls back to
+		// today's pgid sum. Shell-accurate parsing is not worth a quoting
+		// engine here.
+		{"--name inside a quoted argument for something else", `sh -c "echo --name notacontainer"`, "notacontainer"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := commandContainerName(tc.cmd); got != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestSumSubtreeTerminatesOnACycle: /proc is sampled non-atomically, so a
+// ppid can be stale or reparented and the parent->children index can contain
+// a cycle. The walk must terminate and count each pid exactly once.
+func TestSumSubtreeTerminatesOnACycle(t *testing.T) {
+	// 1 -> 2 -> 3 -> 1 (cycle back to the root), plus 2 -> 4.
+	children := map[int][]int{
+		1: {2},
+		2: {3, 4},
+		3: {1},
+	}
+	byPid := map[int]groupStats{
+		1: {jiffies: 1000, rss: 1000}, // the root (conmon) itself: excluded
+		2: {jiffies: 10, rss: 100},
+		3: {jiffies: 20, rss: 200},
+		4: {jiffies: 30, rss: 300},
+	}
+	done := make(chan groupStats, 1)
+	go func() {
+		got, _ := sumSubtree(children, byPid, 1)
+		done <- got
+	}()
+	select {
+	case got := <-done:
+		want := groupStats{jiffies: 60, rss: 600}
+		if got != want {
+			t.Fatalf("got %+v, want %+v (root excluded, each pid counted once)", got, want)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("sumSubtree did not terminate on a cyclic parent->children index")
+	}
+
+	if _, ok := sumSubtree(children, byPid, 99); ok {
+		t.Fatal("a root with no children reported ok; the caller must be able to fall back")
+	}
+}

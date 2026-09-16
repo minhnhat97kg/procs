@@ -165,3 +165,82 @@ func (s *sampler) tick(elapsed time.Duration) {
 	}
 	s.prev = next
 }
+
+// conmonContainerName extracts the container name from a conmon process's
+// /proc/[pid]/cmdline (NUL-separated argv): the argument right after a
+// standalone "-n". A value starting with "-" is rejected as the next flag
+// rather than a name — podman does not accept such container names, and
+// taking one would attribute a whole container to the wrong process.
+// Returns "" when there is no usable name.
+func conmonContainerName(cmdline []byte) string {
+	args := strings.Split(strings.TrimRight(string(cmdline), "\x00"), "\x00")
+	for i, a := range args {
+		if a != "-n" {
+			continue
+		}
+		if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") && args[i+1] != "" {
+			return args[i+1]
+		}
+		return ""
+	}
+	return ""
+}
+
+// commandContainerName extracts the container name from a configured Cmd:
+// the token after "--name", or the value of "--name=X". The split is plain
+// whitespace with no shell-quoting awareness, so a "--name" buried in a
+// quoted argument for some other program is picked up too; that is harmless,
+// since the name then matches no running conmon and sampling falls back to
+// the pgid sum. Returns "" when there is no "--name" (containers started
+// without one, and every non-container command, land here and keep today's
+// behaviour exactly).
+func commandContainerName(cmd string) string {
+	fields := strings.Fields(cmd)
+	for i, tok := range fields {
+		var v string
+		switch {
+		case tok == "--name" && i+1 < len(fields):
+			v = fields[i+1]
+		case strings.HasPrefix(tok, "--name="):
+			v = strings.TrimPrefix(tok, "--name=")
+		default:
+			continue
+		}
+		// Surrounding quotes are stripped so `--name "mem-api"` works; no
+		// further shell processing is done.
+		if v = strings.Trim(v, "\"'"); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// sumSubtree sums byPid over every descendant of root, excluding root
+// itself (for a container that means conmon's own few hundred KB are left
+// out of the container's reading). ok is false when root has no descendants
+// at all, so the caller can fall back rather than report a zero.
+//
+// The visited set is not optional: /proc is read non-atomically, so a pid
+// can be reparented between two reads in the same pass and leave a cycle in
+// the index. Without it this walk can loop forever inside the Manager's
+// sampling goroutine.
+func sumSubtree(children map[int][]int, byPid map[int]groupStats, root int) (groupStats, bool) {
+	var total groupStats
+	visited := map[int]bool{root: true}
+	stack := append([]int(nil), children[root]...)
+	var found bool
+	for len(stack) > 0 {
+		pid := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if visited[pid] {
+			continue
+		}
+		visited[pid] = true
+		found = true
+		st := byPid[pid]
+		total.jiffies += st.jiffies
+		total.rss += st.rss
+		stack = append(stack, children[pid]...)
+	}
+	return total, found
+}
