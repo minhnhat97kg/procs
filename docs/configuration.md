@@ -17,9 +17,13 @@ db:
 
 ## Where the file is found
 
-`procs` searches upward from the current directory for `procs.yaml` and stops at
-the first directory containing `.git` — a config above your repository root is
-never picked up. `-f path` skips the search.
+`procs` searches upward from the current directory for `procs.yaml`, returning
+the first one found. The search stops at `$HOME` (inclusive) or the
+filesystem root, whichever comes first — a config in a parent directory of
+your own tree is yours to use; `$HOME` just stops it wandering into `/` or
+another user's tree. This covers several git repos living side by side
+inside one non-git parent that holds a shared `procs.yaml`: running from
+inside any one of them still finds it. `-f path` skips the search.
 
 Any error mentions the file: `procs.yaml: api: restart must be one of no,
 on-failure, always`. A bad config exits 2 without opening the TUI.

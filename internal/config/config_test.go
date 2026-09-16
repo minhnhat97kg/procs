@@ -247,30 +247,64 @@ func TestAliasToUndefinedAnchorErrorsClearly(t *testing.T) {
 	}
 }
 
-func TestFindWalksUpToGitRoot(t *testing.T) {
-	root := t.TempDir()
-	if err := os.Mkdir(filepath.Join(root, ".git"), 0o755); err != nil {
+// TestFindCrossesInterveningGitRepo is the layout that broke under the old
+// .git-root rule: several git repos side by side inside one non-git parent
+// holding the shared procs.yaml. Running from inside a repo module must
+// still find it.
+func TestFindCrossesInterveningGitRepo(t *testing.T) {
+	parent := t.TempDir()
+	want := write(t, parent, "a:\n  cmd: x\n")
+	repo := filepath.Join(parent, "module-a")
+	if err := os.MkdirAll(filepath.Join(repo, ".git"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	want := write(t, root, "a:\n  cmd: x\n")
-	deep := filepath.Join(root, "x", "y")
+	deep := filepath.Join(repo, "src")
 	if err := os.MkdirAll(deep, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	got, err := Find(deep)
 	if err != nil || got != want {
-		t.Fatalf("got %q err %v", got, err)
+		t.Fatalf("got %q err %v, want %q", got, err, want)
 	}
 }
 
-func TestFindStopsAtGitRoot(t *testing.T) {
-	outer := t.TempDir()
-	write(t, outer, "a:\n  cmd: x\n") // above the git root: must NOT be found
-	root := filepath.Join(outer, "repo")
-	if err := os.MkdirAll(filepath.Join(root, ".git"), 0o755); err != nil {
+func TestFindStopsAtHome(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	outer := filepath.Dir(home) // above $HOME: must NOT be found
+	write(t, outer, "a:\n  cmd: x\n")
+	deep := filepath.Join(home, "x", "y")
+	if err := os.MkdirAll(deep, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Find(root); err == nil {
-		t.Fatal("found procs.yaml above the git root")
+	if _, err := Find(deep); err == nil {
+		t.Fatal("found procs.yaml above $HOME")
+	}
+}
+
+func TestFindPrefersCwdOverParent(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, "a:\n  cmd: x\n") // must lose to the closer one
+	deep := filepath.Join(root, "x", "y")
+	if err := os.MkdirAll(deep, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	want := write(t, deep, "b:\n  cmd: y\n")
+	got, err := Find(deep)
+	if err != nil || got != want {
+		t.Fatalf("got %q err %v, want %q", got, err, want)
+	}
+}
+
+func TestFindNothingFoundIsClearError(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	deep := filepath.Join(home, "x", "y")
+	if err := os.MkdirAll(deep, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_, err := Find(deep)
+	if err == nil || !strings.Contains(err.Error(), FileName) || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("want a clear not-found error, got %v", err)
 	}
 }

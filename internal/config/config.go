@@ -34,19 +34,31 @@ type entry struct {
 	StopGrace string    `yaml:"stop_grace"`
 }
 
-// Find walks up from start until it finds procs.yaml. It does not look above
-// the first directory that contains .git.
+// Find walks upward from start and returns the first procs.yaml found,
+// stopping at $HOME (inclusive) or the filesystem root, whichever comes
+// first. A config in a parent directory of your own tree is yours to use;
+// $HOME is only there to stop it wandering into / or another user's tree.
+// There is deliberately no .git special case: it broke the common layout of
+// several git repos side by side under one non-git parent holding a shared
+// procs.yaml — running from inside a repo found nothing. If $HOME is unset
+// or start is outside it, the walk simply stops at the filesystem root.
 func Find(start string) (string, error) {
 	dir, err := filepath.Abs(start)
 	if err != nil {
 		return "", err
+	}
+	home := ""
+	if h, err := os.UserHomeDir(); err == nil {
+		if abs, err := filepath.Abs(h); err == nil {
+			home = abs
+		}
 	}
 	for {
 		p := filepath.Join(dir, FileName)
 		if _, err := os.Stat(p); err == nil {
 			return p, nil
 		}
-		if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
+		if dir == home {
 			break
 		}
 		parent := filepath.Dir(dir)
