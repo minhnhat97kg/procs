@@ -18,10 +18,13 @@ import (
 )
 
 const usage = `usage:
-  procs [up] [-f procs.yaml] [--env-file path] [--no-tui]   start everything (TUI by default)
+  procs [up] [-f procs.yaml] [--env-file path] [--no-tui] [--chart braille|blocks]
+                                                              start everything (TUI by default)
   procs ls  [-f procs.yaml] [--env-file path]                list configured processes
 
 --env-file defaults to "<config dir>/.env"; --env-file "" disables it.
+--chart selects the Metrics view's chart renderer (braille or blocks);
+  default comes from ~/.config/procs/config.yaml's "chart:" key, else braille.
 `
 
 func main() {
@@ -37,6 +40,7 @@ func run(args []string) int {
 	file := fs.String("f", "", "path to procs.yaml (default: search upward)")
 	envFile := fs.String("env-file", "", `path to .env (default: "<config dir>/.env"; "" disables it)`)
 	noTUI := fs.Bool("no-tui", false, "print merged logs to stdout instead of the TUI")
+	chart := fs.String("chart", "", "chart renderer for the Metrics view: braille or blocks (default: from config file, else braille)")
 	fs.Usage = func() { fmt.Fprint(os.Stderr, usage) }
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -47,16 +51,30 @@ func run(args []string) int {
 			envFileSet = true
 		}
 	})
+	if *chart != "" && !config.ValidChart(*chart) {
+		fmt.Fprintf(os.Stderr, "procs: --chart must be one of braille, blocks (got %q)\n", *chart)
+		return 2
+	}
 
 	switch sub {
 	case "ls":
 		return cmdLs(*file, *envFile, envFileSet)
 	case "up":
-		return cmdUp(*file, *envFile, envFileSet, *noTUI)
+		return cmdUp(*file, *envFile, envFileSet, *noTUI, resolveChart(*chart))
 	default:
 		fmt.Fprint(os.Stderr, usage)
 		return 2
 	}
+}
+
+// resolveChart applies --chart's override over the config file's setting:
+// an explicit flag value wins, otherwise ~/.config/procs/config.yaml (or its
+// silent default, braille).
+func resolveChart(flagVal string) string {
+	if flagVal != "" {
+		return flagVal
+	}
+	return config.LoadSettings().Chart
 }
 
 // resolveEnvFile applies --env-file's default: "<config dir>/.env" unless
@@ -149,7 +167,7 @@ func armForceExit(ctx context.Context) {
 	}()
 }
 
-func cmdUp(file, envFileFlag string, envFileSet, noTUI bool) int {
+func cmdUp(file, envFileFlag string, envFileSet, noTUI bool, chart string) int {
 	be, path, err := loadBackend(file, envFileFlag, envFileSet)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -187,7 +205,7 @@ func cmdUp(file, envFileFlag string, envFileSet, noTUI bool) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	return exitCode(runTUI(ctx, be, path)) // Task 10
+	return exitCode(runTUI(ctx, be, path, chart)) // Task 10
 }
 
 func exitCode(err error) int {
@@ -223,6 +241,6 @@ func runHeadless(ctx context.Context, be proc.Backend, ch <-chan proc.Event) err
 	}
 }
 
-func runTUI(ctx context.Context, be proc.Backend, path string) error {
-	return ui.Run(ctx, be, path)
+func runTUI(ctx context.Context, be proc.Backend, path, chart string) error {
+	return ui.Run(ctx, be, path, chart)
 }

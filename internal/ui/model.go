@@ -44,6 +44,10 @@ const metricsRefresh = 500 * time.Millisecond
 type model struct {
 	be         proc.Backend
 	configPath string
+	// chart selects the Metrics view's chart renderer (config.ChartBraille
+	// or config.ChartBlocks); empty behaves as ChartBraille, so zero-value
+	// model (existing tests calling New directly) keeps working.
+	chart string
 
 	procs    []proc.Snapshot
 	visible  []int    // indexes into procs, in tree row order (or filtered flat order)
@@ -97,9 +101,11 @@ func New(be proc.Backend, configPath string) model {
 	}
 }
 
-// Run blocks until the user quits or ctx is cancelled.
-func Run(ctx context.Context, be proc.Backend, configPath string) error {
+// Run blocks until the user quits or ctx is cancelled. chart is the Metrics
+// view's chart renderer (config.ChartBraille or config.ChartBlocks).
+func Run(ctx context.Context, be proc.Backend, configPath, chart string) error {
 	m := New(be, configPath)
+	m.chart = chart
 	defer m.unsub()
 	// WithoutSignals: bubbletea's own SIGINT/SIGTERM handler would otherwise
 	// race procs' signalContext (main.go) for the same signal. If our

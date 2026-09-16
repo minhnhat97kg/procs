@@ -2,28 +2,33 @@ package ui
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
+	"github.com/charmbracelet/lipgloss"
+	"github.com/nhathuynh/procs/internal/config"
 	"github.com/nhathuynh/procs/internal/proc"
 )
 
-// blockLevels are the eight vertical block glyphs a sparkline cell can be,
-// lowest to highest. Not braille: better resolution isn't worth the font
-// coverage risk, and the rest of the UI stays inside safe box-drawing/block
-// characters.
+// blockLevels are the eight vertical block glyphs the "blocks" chart mode
+// (config.ChartBlocks) draws, lowest to highest — the font-safe fallback for
+// terminals without braille glyph coverage.
 var blockLevels = []rune("▁▂▃▄▅▆▇█")
 
-// metricsShortPane is the innerH floor below which metricsPanel shows only
-// the two header lines and skips the plots — there isn't room to draw
-// anything useful under it.
-const metricsShortPane = 6
+// meterWidth is the constant total width (including its ▕▏ brackets) of the
+// cur-value gauge on each header line.
+const meterWidth = 14
 
-// metricsPanel renders the Metrics view: a CPU and an RSS sparkline over the
-// selected process's sampled history, each with a cur/avg/peak header. The
-// backend call for History happens in refresh (model.go), only while this
-// view is visible — Backend.History is one more call per refresh, not one
-// worth paying every tick for a view nobody may be looking at.
+// metricsMinRows is the floor a chart shrinks to before the next
+// degradation step (dropping the timeline caption and MEM's axis labels,
+// then the charts entirely) kicks in. See metricsContent.
+const metricsMinRows = 2
+
+// metricsPanel renders the Metrics view: a CPU and a MEM area chart over the
+// selected process's sampled history, each with a cur-value header and gauge.
+// The backend call for History happens in refresh (model.go), only while
+// this view is visible.
 // metricsContentFor returns the Metrics view's body; mainPanel frames it and
 // owns the title and tab strip. innerW/innerH are the space left after the
 // frame border and the tab strip line.
@@ -32,7 +37,11 @@ func (m model) metricsContentFor(innerW, innerH int) string {
 	if !ok {
 		return ""
 	}
-	content := metricsContent(sel, m.history, max(1, innerW), max(1, innerH))
+	mode := m.chart
+	if mode == "" {
+		mode = config.ChartBraille
+	}
+	content := metricsContent(sel, m.history, max(1, innerW), max(1, innerH), mode)
 	if sel.State != proc.Running && sel.State != proc.Starting {
 		// A stopped/failed process still shows its history, dimmed — each
 		// line individually, so the dim style's own reset code can't bleed
@@ -47,80 +56,331 @@ func (m model) metricsContentFor(innerW, innerH int) string {
 	return content
 }
 
-// metricsContent builds the Metrics view's body: two header lines plus
-// (space permitting) a sparkline under each.
-func metricsContent(sel proc.Snapshot, hist []proc.Sample, innerW, innerH int) string {
+// metricsContent builds the Metrics view's body: a CPU header+chart and a MEM
+// header+chart. Degrades in a fixed order as innerH shrinks: both charts
+// shrink to metricsMinRows rows, then the timeline caption and MEM's axis
+// labels go, then the charts disappear leaving just the two header lines
+// (which always carry their gauge).
+func metricsContent(sel proc.Snapshot, hist []proc.Sample, innerW, innerH int, mode string) string {
 	cpuVals, rssVals := make([]float64, len(hist)), make([]float64, len(hist))
 	for i, s := range hist {
 		cpuVals[i] = s.CPU
 		rssVals[i] = float64(s.RSS)
 	}
-	cpuCur, cpuAvg, cpuPeak := sel.CPU, mean(cpuVals), maxOf(cpuVals)
-	rssCur, rssAvg, rssPeak := float64(sel.RSS), mean(rssVals), maxOf(rssVals)
-
-	cpuHeader := fmt.Sprintf("CPU  cur %s  avg %s  peak %s  last %s",
-		formatCPUCompact(cpuCur), formatCPUCompact(cpuAvg), formatCPUCompact(cpuPeak), formatWindow(len(hist)))
-	rssHeader := fmt.Sprintf("RSS  cur %s  avg %s  peak %s",
-		formatMBCompact(uint64(rssCur)), formatMBCompact(uint64(rssAvg)), formatMBCompact(uint64(rssPeak)))
-
-	if innerH < metricsShortPane {
-		return cpuHeader + "\n" + rssHeader
-	}
-
 	// CPU's scale is max(100, peak): a multi-core process legitimately
-	// exceeds 100% and must not be clipped. RSS has no such floor; a flat-
-	// zero series (peak 0) draws an empty axis via sparkline's own
-	// scale<=0 guard, not a division by zero.
-	cpuScale := cpuPeak
+	// exceeds 100% and must not be clipped. RSS has no such floor.
+	cpuScale := maxOf(cpuVals)
 	if cpuScale < 100 {
 		cpuScale = 100
 	}
-	cpuPlot := sparkline(cpuVals, innerW, cpuScale)
-	rssPlot := sparkline(rssVals, innerW, rssPeak)
+	rssScale := maxOf(rssVals)
 
-	return strings.Join([]string{cpuHeader, cpuPlot, "", rssHeader, rssPlot}, "\n")
+	cpuHeader := metricHeader("CPU", sel.CPU, cpuScale, formatCPUCompactTrim, innerW)
+	rssHeader := metricHeader("MEM", float64(sel.RSS), rssScale, formatMBCompactTrim, innerW)
+
+	if innerH < 2*metricsMinRows {
+		return cpuHeader + "\n" + rssHeader
+	}
+
+	showExtras := innerH >= 2*metricsMinRows+3
+	rows := metricsMinRows
+	if showExtras {
+		rows = metricsMinRows + (innerH-(2*metricsMinRows+3))/2
+	}
+
+	cpuLines := chartLines(cpuVals, cpuScale, innerW, rows, mode, true, formatCPUCompactTrim)
+	rssLines := chartLines(rssVals, rssScale, innerW, rows, mode, showExtras, formatMBCompactTrim)
+
+	lines := make([]string, 0, 3+2*rows)
+	lines = append(lines, cpuHeader)
+	lines = append(lines, cpuLines...)
+	if showExtras {
+		lines = append(lines, timelineLine(len(hist), innerW))
+	}
+	lines = append(lines, rssHeader)
+	lines = append(lines, rssLines...)
+	return strings.Join(lines, "\n")
 }
 
-// sparkline draws one row of block characters, one cell per sample, newest
-// at the right, scaled to [0, scale]. Fewer samples than width: what exists
-// is drawn left-padded with blanks, so the chart grows rightward as data
-// arrives. scale<=0 (a flat-zero series) draws blanks instead of dividing by
-// zero.
-func sparkline(vals []float64, width int, scale float64) string {
-	if width <= 0 {
-		return ""
+// metricHeader renders one chart's header line: the series name on the
+// left, "cur <value>", the gauge, and the chart's scale maximum, right
+// aligned to innerW. curFmt also formats the scale label, so the two never
+// drift on units/precision.
+func metricHeader(label string, cur, scale float64, curFmt func(float64) string, innerW int) string {
+	right := fmt.Sprintf("cur %s   %s  %s", curFmt(cur), meter(cur, scale, meterWidth), curFmt(scale))
+	pad := innerW - lipgloss.Width(label) - lipgloss.Width(right)
+	if pad < 1 {
+		pad = 1
 	}
-	if len(vals) > width {
-		vals = vals[len(vals)-width:]
+	return padCells(label+strings.Repeat(" ", pad)+right, innerW)
+}
+
+// formatCPUCompactTrim/formatMBCompactTrim reuse the list view's fixed-width
+// formatters (so a 4-digit CPU peak or multi-GB RSS format identically
+// everywhere) but trim the padding those formatters add for column
+// alignment — a header/axis label isn't a column.
+func formatCPUCompactTrim(v float64) string { return strings.TrimSpace(formatCPUCompact(v)) }
+func formatMBCompactTrim(v float64) string  { return strings.TrimSpace(formatMBCompact(uint64(v))) }
+
+// meter renders a fixed-width ▕████░░░░▏ gauge, filled proportionally to
+// value/scale (clamped to [0,1] — an above-scale value still shows full,
+// never overflowing the constant width) and coloured by the same
+// green/yellow/red thresholds as the chart (levelColor).
+func meter(value, scale float64, width int) string {
+	if width < 2 {
+		width = 2
 	}
-	var b strings.Builder
-	b.WriteString(strings.Repeat(" ", width-len(vals)))
-	for _, v := range vals {
+	inner := width - 2
+	ratio := 0.0
+	if scale > 0 {
+		ratio = value / scale
+	}
+	clamped := ratio
+	if clamped < 0 {
+		clamped = 0
+	}
+	if clamped > 1 {
+		clamped = 1
+	}
+	filled := int(math.Round(clamped * float64(inner)))
+	bar := levelColor(ratio).Render(strings.Repeat("█", filled))
+	return "▕" + bar + strings.Repeat("░", inner-filled) + "▏"
+}
+
+// levelColor is the shared green-below-50%, yellow-50-80%, red-above-80%
+// scale used by both the chart columns and the header gauge.
+func levelColor(ratio float64) lipgloss.Style {
+	switch {
+	case ratio > 0.8:
+		return lipgloss.NewStyle().Foreground(colFail)
+	case ratio >= 0.5:
+		return lipgloss.NewStyle().Foreground(colWarn)
+	default:
+		return lipgloss.NewStyle().Foreground(colAccent)
+	}
+}
+
+// timelineLine is the "<window> ago ... now" caption drawn once, under the
+// CPU chart only — the same window applies to MEM's chart, so a second copy
+// would only be noise.
+func timelineLine(nSamples, width int) string {
+	left := formatWindow(nSamples) + " ago"
+	right := "now"
+	pad := width - lipgloss.Width(left) - lipgloss.Width(right)
+	if pad < 1 {
+		pad = 1
+	}
+	return dimStyle.Render(padCells(left+strings.Repeat(" ", pad)+right, width))
+}
+
+// chartLines renders one series' area chart as `rows` lines of exactly
+// `width` cells each. mode selects config.ChartBraille (4x vertical
+// resolution per row via braille dot cells, 2 samples per column) or
+// config.ChartBlocks (the plain fallback: one row of block glyphs, one
+// sample per column, the rest of the rows left blank). showLabels puts the
+// scale maximum on the top row and "0" on the baseline row, right-aligned in
+// a narrow gutter; without it the gutter is dropped entirely.
+func chartLines(vals []float64, scale float64, width, rows int, mode string, showLabels bool, scaleFmt func(float64) string) []string {
+	if rows < 1 {
+		rows = 1
+	}
+	topLabel, botLabel := "", ""
+	gutter := 0
+	if showLabels {
+		topLabel, botLabel = scaleFmt(scale), "0"
+		gutter = max(lipgloss.Width(topLabel), lipgloss.Width(botLabel))
+	}
+	plotWidth := max(0, width-gutter-1)
+
+	var plot [][]string // plot[row][col], pre-rendered styled runes
+	switch mode {
+	case config.ChartBlocks:
+		plot = blockPlot(vals, scale, plotWidth, rows)
+	default:
+		plot = braillePlot(vals, scale, plotWidth, rows)
+	}
+
+	lines := make([]string, rows)
+	for i := 0; i < rows; i++ {
+		label := ""
+		if i == 0 {
+			label = topLabel
+		} else if i == rows-1 {
+			label = botLabel
+		}
+		tick := "┤"
+		if i == rows-1 {
+			tick = "┼"
+		}
+		g := ""
+		if showLabels {
+			g = fmt.Sprintf("%*s", gutter, label)
+		}
+		lines[i] = padCells(g+tick+strings.Join(plot[i], ""), width)
+	}
+	return lines
+}
+
+// braillePlot builds a rows x plotWidth grid of pre-styled braille cells, an
+// area chart filled from the baseline (row rows-1) up. Each cell packs two
+// samples (left dot-column = the earlier one), so plotWidth cells cover
+// 2*plotWidth samples; the newest samples are rightmost, and with fewer
+// samples than that the chart grows from the right (older/missing slots
+// stay blank) rather than stretching. A history longer than 2*plotWidth
+// takes only the newest slice.
+func braillePlot(vals []float64, scale float64, plotWidth, rows int) [][]string {
+	plot := make([][]string, rows)
+	for i := range plot {
+		plot[i] = make([]string, plotWidth)
+	}
+	if plotWidth <= 0 {
+		return plot
+	}
+	totalDots := 4 * rows
+	slots := plotWidth * 2
+	n := len(vals)
+	take := n
+	if take > slots {
+		take = slots
+	}
+	recent := vals[n-take:]
+	missing := slots - take
+
+	dotLevel := func(v float64) int {
 		if scale <= 0 {
-			b.WriteRune(' ')
-			continue
+			return 0
 		}
-		idx := int(v / scale * float64(len(blockLevels)-1))
-		if idx < 0 {
-			idx = 0
-		}
-		if idx > len(blockLevels)-1 {
-			idx = len(blockLevels) - 1
-		}
-		b.WriteRune(blockLevels[idx])
+		l := int(math.Round(v / scale * float64(totalDots)))
+		return clampInt(l, 0, totalDots)
 	}
-	return b.String()
+
+	for c := 0; c < plotWidth; c++ {
+		li, ri := 2*c, 2*c+1
+		leftHas, rightHas := li >= missing, ri >= missing
+		var leftVal, rightVal float64
+		if leftHas {
+			leftVal = recent[li-missing]
+		}
+		if rightHas {
+			rightVal = recent[ri-missing]
+		}
+		leftLevel, rightLevel := 0, 0
+		if leftHas {
+			leftLevel = dotLevel(leftVal)
+		}
+		if rightHas {
+			rightLevel = dotLevel(rightVal)
+		}
+		hasData := leftHas || rightHas
+		ratio := 0.0
+		if hasData && scale > 0 {
+			ratio = maxOf([]float64{leftVal, rightVal}) / scale
+		}
+		style := levelColor(ratio)
+
+		for i := 0; i < rows; i++ {
+			rowFromBottom := rows - 1 - i
+			kLeft, kRight := 0, 0
+			if leftHas {
+				kLeft = clampInt(leftLevel-rowFromBottom*4, 0, 4)
+			}
+			if rightHas {
+				kRight = clampInt(rightLevel-rowFromBottom*4, 0, 4)
+			}
+			mask := dotMask(kLeft, kRight)
+			isBaseline := i == rows-1
+			switch {
+			case mask != 0:
+				plot[i][c] = style.Render(string(rune(0x2800 + mask)))
+			case isBaseline:
+				plot[i][c] = dimStyle.Render("─")
+			default:
+				plot[i][c] = " "
+			}
+		}
+	}
+	return plot
 }
 
-func mean(vals []float64) float64 {
-	if len(vals) == 0 {
-		return 0
+// dotMask packs kLeft/kRight (each 0..4 dots filled from the bottom of the
+// cell) into a single braille cell's dot bits. Braille dot numbering: left
+// column top-to-bottom is 1,2,3,7 (bits 0x01,0x02,0x04,0x40); right column
+// is 4,5,6,8 (bits 0x08,0x10,0x20,0x80).
+func dotMask(kLeft, kRight int) int {
+	mask := 0
+	if kLeft >= 1 {
+		mask |= 0x40
 	}
-	var sum float64
-	for _, v := range vals {
-		sum += v
+	if kLeft >= 2 {
+		mask |= 0x04
 	}
-	return sum / float64(len(vals))
+	if kLeft >= 3 {
+		mask |= 0x02
+	}
+	if kLeft >= 4 {
+		mask |= 0x01
+	}
+	if kRight >= 1 {
+		mask |= 0x80
+	}
+	if kRight >= 2 {
+		mask |= 0x20
+	}
+	if kRight >= 3 {
+		mask |= 0x10
+	}
+	if kRight >= 4 {
+		mask |= 0x08
+	}
+	return mask
+}
+
+// blockPlot is the config.ChartBlocks fallback: a single row of block
+// glyphs (one sample per column, newest at the right), coloured the same
+// way as braille mode. Every row above the last is left blank so the
+// layout math in chartLines does not need to know which mode is active.
+func blockPlot(vals []float64, scale float64, plotWidth, rows int) [][]string {
+	plot := make([][]string, rows)
+	for i := range plot {
+		plot[i] = make([]string, plotWidth)
+		for c := range plot[i] {
+			plot[i][c] = " "
+		}
+	}
+	if plotWidth <= 0 || rows == 0 {
+		return plot
+	}
+	line := plot[rows-1]
+	v := vals
+	if len(v) > plotWidth {
+		v = v[len(v)-plotWidth:]
+	}
+	pad := plotWidth - len(v)
+	for i := 0; i < pad; i++ {
+		line[i] = " "
+	}
+	for i, val := range v {
+		ratio := 0.0
+		if scale > 0 {
+			ratio = val / scale
+		}
+		idx := 0
+		if scale > 0 {
+			idx = clampInt(int(math.Round(ratio*float64(len(blockLevels)-1))), 0, len(blockLevels)-1)
+		}
+		line[pad+i] = levelColor(ratio).Render(string(blockLevels[idx]))
+	}
+	return plot
+}
+
+func clampInt(v, lo, hi int) int {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
 }
 
 func maxOf(vals []float64) float64 {
@@ -133,11 +393,11 @@ func maxOf(vals []float64) float64 {
 	return m
 }
 
-// formatWindow renders the CPU chart's "last Ns"/"last Nm" window length
-// from the number of samples in history. Assumes one sample per second, the
-// sampler's default sampleInterval — this is a display label, not a
-// scaling input, so drift if sampleInterval were ever made user-configurable
-// would only blur the label, not the chart's math.
+// formatWindow renders the chart's "last Ns"/"last Nm" window length from
+// the number of samples in history. Assumes one sample per second, the
+// sampler's default sampleInterval — this is a display label, not a scaling
+// input, so drift if sampleInterval were ever made user-configurable would
+// only blur the label, not the chart's math.
 func formatWindow(nSamples int) string {
 	d := time.Duration(nSamples) * time.Second
 	if d >= time.Minute {
