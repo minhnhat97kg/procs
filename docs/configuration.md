@@ -31,7 +31,7 @@ on-failure, always`. A bad config exits 2 without opening the TUI.
 | `cmd` | *(required)* | Run via `$SHELL -c` (falls back to `/bin/sh`). |
 | `cwd` | the config file's directory | Relative paths resolve against the config file, not your shell's cwd. |
 | `env` | none | Added to the process's environment on top of `procs`' own. |
-| `depends_on` | none | Names that must be running before this one starts. |
+| `depends_on` | none | Names (or name: condition map) that gate starting this one. See below. |
 | `restart` | `no` | `no`, `on-failure`, or `always`. |
 | `stop_grace` | `10s` | How long SIGTERM gets before SIGKILL. Any Go duration. |
 
@@ -67,12 +67,43 @@ awk:   { cmd: "awk '{print $1}' access.log" }
 
 ## Dependencies
 
-`depends_on` gates *starting*: a process waits until each dependency is running.
-It is a DAG, not a tree — a process may depend on several — and a cycle is
-rejected at load (`procs.yaml: dependency cycle: a -> b -> a`).
+`depends_on` gates *starting*. It is a DAG, not a tree — a process may depend
+on several — and a cycle is rejected at load (`procs.yaml: dependency cycle: a
+-> b -> a`).
 
-The tree in the process list draws each process under its **first** dependency;
-the rest show as `+N deps` on the row, and `i` lists them all.
+The plain list form waits for each dependency to be running, same as always:
+
+```yaml
+depends_on: [db, cache]
+```
+
+The map form names a per-dependency **condition** instead:
+
+```yaml
+depends_on:
+  db: { condition: running }               # default — same as the list form
+  migrate: { condition: completed }        # exited, any status (success or failure)
+  build: { condition: completed_successfully }   # exited 0
+```
+
+| Condition | Satisfied when |
+|---|---|
+| `running` (default) | The dependency's state is Running. |
+| `completed` | The dependency has run and exited — `Stopped` or `Failed` — whatever the status. A process that has never started does not count; it gets started first. |
+| `completed_successfully` | The dependency has run and exited 0 (`Stopped`). A `Failed` run never satisfies this, no matter how long you wait — the dependent stays down, and a line naming the dependency and the unmet condition is written to the dependent's own log so this is never a silent hang. |
+
+There is deliberately no `healthy` condition: that needs a readiness probe,
+which procs does not have. A config that names it is rejected at load with an
+error naming the three conditions above, rather than silently ignored.
+
+An already-satisfied one-shot is not re-run just because something depends on
+it: if `build` finished `completed_successfully` earlier in the session,
+starting a second process that also depends on it leaves `build` alone. Only
+`r` restart on `build` itself re-runs it — that is the user asking directly.
+
+The tree in the process list draws each process under its **first** dependency
+(in file order, for the map form too); the rest show as `+N deps` on the row,
+and `i` lists them all.
 
 What the three action keys do:
 

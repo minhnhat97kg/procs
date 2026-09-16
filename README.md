@@ -11,7 +11,7 @@ api:
   stop_grace: 5s          # SIGTERM → wait → SIGKILL (default 10s)
 web:
   cmd: pnpm dev
-  depends_on: [api]       # waits until api is running
+  depends_on: [api]       # waits until api is running; see docs/configuration.md for one-shot conditions
 ```
 
 ```
