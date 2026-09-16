@@ -4,10 +4,27 @@ import "github.com/nhathuynh/procs/internal/proc"
 
 // buildTree lays out procs as a depends_on forest, flattened depth-first into
 // row order. depends_on is a DAG, not a tree: a node with several
-// dependencies nests under its first (primary parent) only — the remaining
-// dependencies are not drawn as extra edges here (view.go turns them into a
-// "+N deps" suffix on the row instead). Children of a parent, and roots
-// themselves, keep procs' own order (config order — see proc.Manager.List).
+// dependencies nests under one parent only — the remaining dependencies are
+// not drawn as extra edges here (view.go turns them into a "+N deps" suffix
+// on the row instead). Children of a parent, and roots themselves, keep
+// procs' own order (config order — see proc.Manager.List).
+//
+// Which parent: whatever is actually holding the process up right now
+// (Snapshot.WaitingOn) when it is waiting, else the static depends_on[0].
+// A tree that nests a blocked process under a dependency which is already
+// running says nothing; nesting it under its live blocker makes "what is
+// holding everything up" the shape of the tree itself.
+//
+// The tie-break for a process with several unmet dependencies is made
+// upstream and is deterministic: proc's waiter walks depends_on in config
+// order and parks on the first entry that is not yet satisfied, publishing
+// exactly that name as WaitingOn. So the rule here is "the first unmet
+// dependency in config order", it only changes when that dependency is
+// genuinely satisfied, and the shape cannot flicker between ticks.
+//
+// This cannot introduce a cycle the static shape didn't already have:
+// WaitingOn is always one of the process's own depends_on entries, so the
+// edges chosen here are a subgraph of the DAG proc.New already validated.
 //
 // Returns visible (process indexes into procs, in tree/row order) and
 // prefixes (the tree(1)-style connector string for each row, same
@@ -30,6 +47,15 @@ func buildTree(procs []proc.Snapshot) (visible []int, prefixes []string) {
 			// An unresolvable primary dependency can't happen — proc.New
 			// validates every depends_on entry at load — but falling back to
 			// a root rather than dropping the row is the cheap safe choice.
+		}
+		// A live blocker wins over the static primary dependency. Guarded on
+		// resolvability (and on not being the process itself) for the same
+		// reason as above: an unknown name degrades to the static shape
+		// rather than dropping the row.
+		if p.WaitingOn != "" {
+			if pi, ok := idxByName[p.WaitingOn]; ok && pi != i {
+				parent = pi
+			}
 		}
 		if parent == -1 {
 			roots = append(roots, i)

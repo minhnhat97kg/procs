@@ -331,9 +331,9 @@ func rowText(p proc.Snapshot, prefix string, innerW int, metrics bool) string {
 	nameField := padCells(name, n)
 	// A process parked on a dependency has no meaningful CPU or memory, so the
 	// two metric columns carry what it is actually waiting for instead —
-	// otherwise the row reads "pend 0.0% 0.0M" with no hint of the blocker,
-	// and the tree (which nests under the FIRST dependency) can even point at
-	// one that is already running.
+	// otherwise the row reads "pend 0.0% 0.0M" with no hint of the blocker.
+	// The tree nests it under that same blocker (see buildTree); the row
+	// still spells it out, since the parent row can be scrolled off.
 	if p.State == proc.Pending && p.WaitingOn != "" {
 		stateField := stateStyle(full).Render("wait")
 		blocker := padCells("→"+p.WaitingOn, metricsFixedWidth-8)
