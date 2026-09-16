@@ -47,8 +47,11 @@ func TestRowShowsAgeInCurrentState(t *testing.T) {
 // the time remaining, and that number strictly decreases as the clock moves.
 func TestRowCountsDownRestartBackoff(t *testing.T) {
 	p := proc.Snapshot{Name: "api", State: proc.Failed, Exit: 1, Since: t0, RestartAt: t0.Add(5 * time.Second)}
+	// Deliberately off the second boundary: a refresh tick lands wherever it
+	// lands, and truncating 4.6s left to "4s" would show a countdown that
+	// reaches 0 a whole second before the restart fires.
 	var seen []string
-	for _, elapsed := range []time.Duration{0, 2 * time.Second, 4 * time.Second} {
+	for _, elapsed := range []time.Duration{400 * time.Millisecond, 2400 * time.Millisecond, 4400 * time.Millisecond} {
 		seen = append(seen, stripANSI(rowText(p, "", 60, true, t0.Add(elapsed))))
 	}
 	for i, want := range []string{"5s", "3s", "1s"} {
