@@ -90,8 +90,23 @@ func (s *logSink) run(f *os.File) {
 	// One write per line, no bufio: the buffering that matters is already
 	// the channel above, and an unflushed bufio is exactly how a shutdown
 	// leaves a truncated last line.
-	write := func(line string) {
+	raw := func(line string) {
 		_, _ = f.WriteString(line + "\n")
+	}
+	// A gap is marked where it happened rather than summarised at close: a
+	// procs that runs for hours would otherwise have to be stopped before
+	// the user could learn it lost an hour-old line, and a count at the end
+	// of the file says nothing about which lines are missing.
+	var reported uint64
+	noteDrops := func() {
+		if n := s.dropped.Load(); n > reported {
+			raw("procs: dropped " + strconv.FormatUint(n-reported, 10) + " log lines (writer could not keep up)")
+			reported = n
+		}
+	}
+	write := func(line string) {
+		noteDrops()
+		raw(line)
 	}
 	for {
 		select {
@@ -103,9 +118,7 @@ func (s *logSink) run(f *os.File) {
 				case line := <-s.lines:
 					write(line)
 				default:
-					if n := s.dropped.Load(); n > 0 {
-						write("procs: dropped " + strconv.FormatUint(n, 10) + " log lines (writer could not keep up)")
-					}
+					noteDrops()
 					return
 				}
 			}
