@@ -59,6 +59,21 @@ Headless, for CI or a tmux pane:
 
 Run the test suite with `go test -race ./...`.
 
+## Settings
+
+The Metrics view's CPU/MEM charts are braille area charts by default (4x
+the vertical resolution of a plain block sparkline, coloured green/yellow/
+red by how close each column is to the chart's scale). If your terminal
+font is missing braille glyphs, fall back to the old block-glyph renderer:
+
+```yaml
+# ~/.config/procs/config.yaml ($XDG_CONFIG_HOME/procs/config.yaml if set)
+chart: blocks   # braille (default) | blocks
+```
+
+or override it for one run with `procs --chart blocks`. See
+[docs/configuration.md](docs/configuration.md#chart-setting) for details.
+
 ## Documentation
 
 - [docs/configuration.md](docs/configuration.md) — every `procs.yaml` field, what `s`/`d`/`r` cascade to, and why `${VAR}` and `$VAR` behave differently.

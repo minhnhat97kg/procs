@@ -264,3 +264,26 @@ sends SIGKILL. There is no path that skips the SIGKILL.
 A descendant that escapes the process group (`setsid`) and holds the terminal
 open cannot be signalled by `procs`; it stops waiting for such a process after
 one second rather than hanging. `procs` still exits, and the escapee survives.
+
+## Settings file (chart setting) {#chart-setting}
+
+Separate from `procs.yaml` (which describes *what to run*), `procs` reads one
+small settings file for *how the TUI looks*:
+`$XDG_CONFIG_HOME/procs/config.yaml`, or `~/.config/procs/config.yaml` if
+`$XDG_CONFIG_HOME` is unset. Today it has exactly one key:
+
+```yaml
+chart: blocks   # braille (default) | blocks
+```
+
+`chart` picks the Metrics view's CPU/MEM chart renderer:
+
+| Value | Renders as |
+|---|---|
+| `braille` (default) | An area chart of braille dot cells — 4x the vertical resolution of a plain block row, 2 samples per terminal column. |
+| `blocks` | A single row of block glyphs (`▁▂▃▄▅▆▇█`), for a terminal/font without braille coverage. |
+
+A missing file, a missing `chart:` key, or a file that fails to parse all
+fall back to `braille` silently — this is never a reason `procs` refuses to
+start. `procs --chart braille|blocks` overrides the file for one run; any
+other value is a usage error naming both options.
