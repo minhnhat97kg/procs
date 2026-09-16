@@ -28,15 +28,13 @@ const (
 )
 
 // Condition is what a Dependency requires of the process it names before its
-// dependent may start. Deliberately three, not four: a "healthy" condition
-// needs a readiness probe procs does not have, so internal/config rejects it
-// at load rather than silently treating it as one of these.
+// dependent may start.
 type Condition string
 
 const (
-	// DepRunning is the default and today's only behaviour: the dependency's
-	// state is Running, observed edge-wise (see Process.waitFor) so a
-	// dependency that flaps faster than the poll interval is still caught.
+	// DepRunning is the default: the dependency's state is Running, observed
+	// edge-wise (see Process.waitFor) so a dependency that flaps faster than
+	// the poll interval is still caught.
 	DepRunning Condition = "running"
 	// DepCompleted is satisfied once the dependency has run and exited, at
 	// Stopped or Failed, whatever the exit status. A process that has never
@@ -45,6 +43,12 @@ const (
 	// DepCompletedSuccessfully is satisfied only by an exit-0 Stopped run; a
 	// Failed dependency never satisfies it, no matter how long you wait.
 	DepCompletedSuccessfully Condition = "completed_successfully"
+	// DepHealthy is satisfied when the dependency is Running AND its
+	// readiness probe reports ready (see Process.runProbe). A dependency
+	// with no probe can never carry this condition: internal/config rejects
+	// it at load, naming both processes, rather than silently treating it as
+	// DepRunning.
+	DepHealthy Condition = "healthy"
 )
 
 // Dependency is one depends_on edge: a name plus the condition that must
@@ -81,6 +85,10 @@ type Config struct {
 	// sees: Env (this process's own env: block) beats the real environment,
 	// which beats DotEnv. See Process.run.
 	DotEnv map[string]string
+	// Probe is the readiness probe this process runs while Running, or nil
+	// for a process considered ready the moment it is Running (every config
+	// written before probes existed). See Probe and Process.runProbe.
+	Probe *Probe
 }
 
 // Snapshot is the read-only view handed to the UI.
@@ -105,6 +113,19 @@ type Snapshot struct {
 	Cmd       string
 	Cwd       string
 	Env       map[string]string // copy of the config's map; UI must not alias config state
+
+	// HasProbe is true when this process has a configured Probe at all — the
+	// UI needs this to distinguish "ready" from "no probe, so trivially
+	// ready": a probe-less process is always Ready.
+	HasProbe bool
+	// Ready reports the last readiness probe result while Running, and is
+	// always true when HasProbe is false. Reset to false whenever the
+	// current run ends.
+	Ready bool
+	// ProbeErr is the most recent probe failure's error/status text, or ""
+	// when the last probe succeeded (or none has failed yet). Shown in the
+	// UI's Health row alongside Ready.
+	ProbeErr string
 }
 
 // Sample is one sampler tick's CPU/RSS reading for a process, kept in its

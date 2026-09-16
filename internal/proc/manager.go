@@ -81,8 +81,16 @@ func New(cfgs []Config) (*Manager, error) {
 	}
 	for _, c := range cfgs {
 		for _, d := range c.DependsOn {
-			if _, ok := m.procs[d.Name]; !ok {
+			target, ok := m.procs[d.Name]
+			if !ok {
 				return nil, fmt.Errorf("%s: depends_on %q does not exist", c.Name, d.Name)
+			}
+			// A "healthy" condition on a probe-less dependency would
+			// silently mean "running" — the user would believe they have a
+			// guarantee they do not. Reject it at load instead, naming both
+			// processes.
+			if d.Condition == DepHealthy && target.cfg.Probe == nil {
+				return nil, fmt.Errorf("%s: depends_on %q with condition healthy, but %q has no ready probe", c.Name, d.Name, d.Name)
 			}
 		}
 	}

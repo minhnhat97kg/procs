@@ -65,6 +65,15 @@ type Process struct {
 	runningGen  uint64        // incremented in setState whenever the new state is Running; see waitRunning.
 	done        chan struct{} // closed when the current run's Wait returned
 
+	// ready and probeErr are written only by runProbe (owned by the current
+	// run — see run()) and reset by transitionToStartingLocked for the next
+	// one. ready is always true when cfg.Probe is nil: a process without a
+	// readiness probe is considered ready the moment it is Running. probeErr
+	// is the last probe failure's text, kept around (even once ready again,
+	// or after the run ends) so the UI's Health row can show why.
+	ready    bool
+	probeErr string
+
 	logs *ring.Buffer
 	// emit publishes an Event. It is called from run() and its pty-reader
 	// goroutine, either of which may outlive a Stop() call or even the
@@ -83,6 +92,9 @@ func newProcess(cfg Config, emit func(Event)) *Process {
 	if cfg.Restart == "" {
 		cfg.Restart = RestartNo
 	}
+	if cfg.Probe != nil {
+		cfg.Probe.applyDefaults()
+	}
 	done := make(chan struct{})
 	close(done) // nothing running yet
 	return &Process{
@@ -90,6 +102,7 @@ func newProcess(cfg Config, emit func(Event)) *Process {
 		state: Pending,
 		since: time.Now(),
 		done:  done,
+		ready: cfg.Probe == nil, // trivially ready when there is no probe to run
 		logs:  ring.New(DefaultLogLines),
 		emit:  emit,
 	}
@@ -131,6 +144,9 @@ func (p *Process) transitionToStartingLocked() {
 	p.since = time.Now()
 	p.done = make(chan struct{})
 	p.runStarted = time.Now() // measures the whole attempt, for the stability check
+	// A new run starts not-ready (trivially true when there's no probe): the
+	// previous run's readiness says nothing about this one.
+	p.ready = p.cfg.Probe == nil
 }
 
 // Start spawns the process asynchronously. Error only if it is already live.
@@ -217,6 +233,21 @@ func (p *Process) run(done chan struct{}) {
 		p.setState(Running)
 	}
 
+	// The prober is owned by this run, exactly like the pty reader below:
+	// started only once we're actually Running, stopped and joined before
+	// run() returns. proberDone stays nil (and is simply not joined below)
+	// when there is no probe or this run never reached Running.
+	var proberStop chan struct{}
+	var proberDone chan struct{}
+	if p.cfg.Probe != nil && !stopped {
+		proberStop = make(chan struct{})
+		proberDone = make(chan struct{})
+		go func() {
+			defer close(proberDone)
+			p.runProbe(p.cfg.Probe, proberStop)
+		}()
+	}
+
 	copied := make(chan struct{})
 	go func() {
 		defer close(copied)
@@ -231,6 +262,21 @@ func (p *Process) run(done chan struct{}) {
 	}()
 
 	werr := cmd.Wait()
+
+	// Join the prober now, before anything else about the run's end is
+	// decided: the run is ending, so its readiness says nothing more (see
+	// the reset below), and — like the pty reader — it must not outlive
+	// run(). Unlike the pty reader this is a clean stop, not a bounded
+	// best-effort drain: nothing about the prober can block past its own
+	// Timeout on a single in-flight check.
+	if proberDone != nil {
+		close(proberStop)
+		<-proberDone
+	}
+	p.mu.Lock()
+	p.ready = p.cfg.Probe == nil // this run is over; only "no probe" is trivially still ready
+	p.mu.Unlock()
+
 	// CPU/RSS are not zeroed synchronously here: the Manager's sampler (see
 	// sampler.go) owns p.cpu/p.rss now, not this run, and zeroes them itself
 	// — within one sampleInterval — once this process's pgid stops showing up
@@ -472,7 +518,7 @@ func (p *Process) waitFor(cond Condition, closed <-chan struct{}) (ok bool, unme
 	p.mu.Unlock()
 	for {
 		p.mu.Lock()
-		state, stopped, gen, exit, name, policy := p.state, p.userStopped, p.runningGen, p.exit, p.cfg.Name, p.cfg.Restart
+		state, stopped, gen, exit, name, policy, ready := p.state, p.userStopped, p.runningGen, p.exit, p.cfg.Name, p.cfg.Restart, p.ready
 		p.mu.Unlock()
 
 		terminal := state == Stopped || state == Failed
@@ -489,6 +535,19 @@ func (p *Process) waitFor(cond Condition, closed <-chan struct{}) (ok bool, unme
 			}
 			if final {
 				return false, fmt.Sprintf("%s: %s (exit %d), depends_on requires completed_successfully", name, state, exit)
+			}
+		case DepHealthy:
+			// A level check, not runningGen's edge check: unlike DepRunning,
+			// a dependency that flapped through Running-and-ready faster than
+			// the 20ms poll interval was never actually usable by the
+			// dependent during that instant either, so there is nothing to
+			// catch retroactively — the dependent needs it healthy *now*, not
+			// "was healthy at some point".
+			if state == Running && ready {
+				return true, ""
+			}
+			if final {
+				return false, fmt.Sprintf("%s: %s (exit %d), depends_on requires healthy", name, state, exit)
 			}
 		default: // DepRunning
 			if state == Running || gen > startGen {
@@ -577,5 +636,8 @@ func (p *Process) Snapshot() Snapshot {
 		WaitingOn: p.waitingOn,
 		Cwd:       p.cfg.Cwd,
 		Env:       env,
+		HasProbe:  p.cfg.Probe != nil,
+		Ready:     p.ready,
+		ProbeErr:  p.probeErr,
 	}
 }
