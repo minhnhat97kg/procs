@@ -472,3 +472,35 @@ func TestWaitRunningSurvivesFlappingDependency(t *testing.T) {
 		t.Fatal("waitRunning never returned (missed the flap and is still polling)")
 	}
 }
+
+// TestDotEnvReachesChildAndPrecedence asserts, from the child's own captured
+// output (not from Config fields), the precedence documented in
+// docs/configuration.md: this process's own env: beats the real
+// environment, which beats DotEnv. Each of the three env vars used here
+// exercises exactly one level of that ladder.
+func TestDotEnvReachesChildAndPrecedence(t *testing.T) {
+	skipOnWindows(t)
+	t.Setenv("PROCS_TEST_REAL_ONLY", "real")
+	t.Setenv("PROCS_TEST_REAL_VS_DOTENV", "real-wins")
+
+	p := newProcess(Config{
+		Name: "envtest",
+		Cmd:  "echo dotenv=$PROCS_TEST_DOTENV_ONLY; echo real=$PROCS_TEST_REAL_ONLY; echo override=$PROCS_TEST_REAL_VS_DOTENV; echo cfgenv=$PROCS_TEST_CFG_OVERRIDE",
+		DotEnv: map[string]string{
+			"PROCS_TEST_DOTENV_ONLY":    "from-dotenv",
+			"PROCS_TEST_REAL_VS_DOTENV": "dotenv-loses",
+			"PROCS_TEST_CFG_OVERRIDE":   "dotenv-loses-too",
+		},
+		Env: map[string]string{"PROCS_TEST_CFG_OVERRIDE": "cfg-wins"},
+	}, func(Event) {})
+	if err := p.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waitState(t, p, Stopped, 3*time.Second)
+	got := strings.Join(p.Logs(), "\n")
+	for _, want := range []string{"dotenv=from-dotenv", "real=real", "override=real-wins", "cfgenv=cfg-wins"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("logs missing %q; got:\n%s", want, got)
+		}
+	}
+}

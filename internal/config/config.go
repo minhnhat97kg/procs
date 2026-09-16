@@ -71,8 +71,21 @@ func Find(start string) (string, error) {
 	return "", fmt.Errorf("%s not found (searched from %s)", FileName, start)
 }
 
-// Load parses and validates the file. Process order matches the file.
+// Load parses and validates the file, also loading "<config dir>/.env" (if
+// present) for ${VAR} expansion and for every process's environment. See
+// LoadWithEnvFile to point elsewhere or disable it.
 func Load(path string) ([]proc.Config, error) {
+	return load(path, filepath.Join(filepath.Dir(path), ".env"))
+}
+
+// LoadWithEnvFile is Load but reads envFile as the dotenv source instead of
+// the default "<config dir>/.env". An empty envFile disables dotenv loading
+// entirely (cmd/procs's `--env-file ""`).
+func LoadWithEnvFile(path, envFile string) ([]proc.Config, error) {
+	return load(path, envFile)
+}
+
+func load(path, envFile string) ([]proc.Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		// os.ReadFile returns a *PathError whose own Error() already embeds
@@ -84,6 +97,13 @@ func Load(path string) ([]proc.Config, error) {
 			err = pe.Err
 		}
 		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	var dotenv map[string]string
+	if envFile != "" {
+		dotenv, err = parseDotEnv(envFile)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", envFile, err)
+		}
 	}
 	var doc yaml.Node
 	if err := yaml.Unmarshal(data, &doc); err != nil {
@@ -110,7 +130,7 @@ func Load(path string) ([]proc.Config, error) {
 		if err := dec.Decode(&e); err != nil {
 			return nil, fmt.Errorf("%s: %s: %s", path, name, unknownField(err))
 		}
-		c, err := toConfig(name, e, base)
+		c, err := toConfig(name, e, base, dotenv)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %s: %w", path, name, err)
 		}
@@ -123,7 +143,7 @@ func Load(path string) ([]proc.Config, error) {
 	return cfgs, nil
 }
 
-func toConfig(name string, e entry, base string) (proc.Config, error) {
+func toConfig(name string, e entry, base string, dotenv map[string]string) (proc.Config, error) {
 	if e.Cmd == "" {
 		return proc.Config{}, errors.New("cmd is required")
 	}
@@ -133,14 +153,15 @@ func toConfig(name string, e entry, base string) (proc.Config, error) {
 	}
 	c := proc.Config{
 		Name:      name,
-		Cmd:       expandBraced(e.Cmd),
+		Cmd:       expandBraced(e.Cmd, dotenv),
 		DependsOn: deps,
 		Restart:   proc.RestartNo,
 		StopGrace: proc.DefaultStopGrace,
 		Env:       map[string]string{},
+		DotEnv:    dotenv,
 	}
 	for k, v := range e.Env {
-		c.Env[k] = expandBraced(v)
+		c.Env[k] = expandBraced(v, dotenv)
 	}
 	c.Cwd = base
 	if e.Cwd != "" {
@@ -225,17 +246,62 @@ func parseDependsOn(n *yaml.Node) ([]proc.Dependency, error) {
 	}
 }
 
-// expandBraced substitutes ${VAR} from the environment and leaves every other
-// dollar form ($VAR, $1, $$, $(cmd)) for the shell to handle at run time. A
-// malformed ${...} that isn't a valid identifier (e.g. ${1}, ${}, ${A-B}) is
-// left verbatim rather than treated as an expansion.
-func expandBraced(s string) string {
+// expandBraced substitutes ${VAR} from the real environment, falling back to
+// dotenv (the parsed .env, may be nil) when the real environment doesn't
+// have it, and leaves every other dollar form ($VAR, $1, $$, $(cmd)) for the
+// shell to handle at run time. A malformed ${...} that isn't a valid
+// identifier (e.g. ${1}, ${}, ${A-B}) is left verbatim rather than treated
+// as an expansion.
+func expandBraced(s string, dotenv map[string]string) string {
 	return bracedVar.ReplaceAllStringFunc(s, func(m string) string {
-		return os.Getenv(m[2 : len(m)-1])
+		name := m[2 : len(m)-1]
+		if v, ok := os.LookupEnv(name); ok {
+			return v
+		}
+		return dotenv[name]
 	})
 }
 
 var bracedVar = regexp.MustCompile(`\$\{[A-Za-z_][A-Za-z0-9_]*\}`)
+
+// parseDotEnv reads a dotenv file: one KEY=value per line. Blank lines and
+// lines starting with '#' are ignored, an optional "export " prefix is
+// tolerated, and surrounding single or double quotes are stripped from the
+// value. There is no shell evaluation and no interpolation between entries
+// — this is a dotenv file, not a script. A missing file is not an error
+// (nil, nil); anything else reading it is.
+func parseDotEnv(path string) (map[string]string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	out := map[string]string{}
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		line = strings.TrimPrefix(line, "export ")
+		key, val, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		key = strings.TrimSpace(key)
+		val = strings.TrimSpace(val)
+		if len(val) >= 2 {
+			if (val[0] == '"' && val[len(val)-1] == '"') || (val[0] == '\'' && val[len(val)-1] == '\'') {
+				val = val[1 : len(val)-1]
+			}
+		}
+		if key != "" {
+			out[key] = val
+		}
+	}
+	return out, nil
+}
 
 // resolveAliases returns a copy of n with every AliasNode in the tree
 // replaced by a (recursively resolved) copy of the node it points to.

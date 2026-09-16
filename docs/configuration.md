@@ -99,6 +99,25 @@ loop:  { cmd: 'for i in 1 2 3; do echo $i; done' }
 awk:   { cmd: "awk '{print $1}' access.log" }
 ```
 
+## `.env`
+
+If `<config dir>/.env` exists, `procs` loads it: one `KEY=value` per line,
+`#` comments and blank lines ignored, an optional `export ` prefix tolerated,
+and surrounding single or double quotes stripped from the value. It is a
+dotenv file, not a script — no shell evaluation, and no interpolation
+between its own entries.
+
+It feeds two things: `${VAR}` expansion at load time (above), and every
+process's environment directly, so commands no longer need `set -a; . ./.env;
+set +a` themselves. Precedence, low to high:
+
+```
+.env  <  procs' real environment  <  this process's own env:
+```
+
+A missing `.env` is not an error. `--env-file path` points at a different
+file; `--env-file ""` disables loading entirely.
+
 ## Dependencies
 
 `depends_on` gates *starting*. It is a DAG, not a tree — a process may depend

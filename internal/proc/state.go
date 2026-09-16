@@ -76,6 +76,11 @@ type Config struct {
 	// The budget itself also resets whenever a run lasts >= stableAfter,
 	// same rule as the backoff reset (see Process.scheduleRestart).
 	MaxRestarts int
+	// DotEnv holds values loaded from the config's .env file (internal/config),
+	// the lowest-precedence of the three environment sources a child process
+	// sees: Env (this process's own env: block) beats the real environment,
+	// which beats DotEnv. See Process.run.
+	DotEnv map[string]string
 }
 
 // Snapshot is the read-only view handed to the UI.

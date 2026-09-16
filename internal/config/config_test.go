@@ -21,6 +21,13 @@ func write(t *testing.T, dir, body string) string {
 	return p
 }
 
+func writeEnvFile(t *testing.T, dir, body string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, ".env"), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestLoadOrderedAndDefaults(t *testing.T) {
 	t.Setenv("PORT", "9000")
 	p := write(t, t.TempDir(), `
@@ -93,6 +100,95 @@ func TestMaxRestartsLoadsAndDefaults(t *testing.T) {
 	}
 	if cfgs[1].MaxRestarts != 0 {
 		t.Fatalf("b.MaxRestarts = %d, want 0 (default/unlimited)", cfgs[1].MaxRestarts)
+	}
+}
+
+func TestDotEnvExpandsVarAtLoadTime(t *testing.T) {
+	dir := t.TempDir()
+	writeEnvFile(t, dir, "PORT=9000\n")
+	p := write(t, dir, "a:\n  cmd: echo ${PORT}\n")
+	cfgs, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfgs[0].Cmd != "echo 9000" {
+		t.Fatalf("got %q", cfgs[0].Cmd)
+	}
+}
+
+func TestDotEnvMissingIsSilent(t *testing.T) {
+	dir := t.TempDir() // no .env written
+	p := write(t, dir, "a:\n  cmd: echo ${PORT}\n")
+	cfgs, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfgs[0].Cmd != "echo " {
+		t.Fatalf("got %q", cfgs[0].Cmd)
+	}
+}
+
+// TestRealEnvOverridesDotEnv: the real environment procs itself was
+// launched with wins over a .env entry of the same name, both for ${VAR}
+// expansion and for the child's environment (see internal/proc's
+// TestDotEnvReachesChildAndPrecedence for the child-process half).
+func TestRealEnvOverridesDotEnv(t *testing.T) {
+	dir := t.TempDir()
+	writeEnvFile(t, dir, "PORT=9000\n")
+	t.Setenv("PORT", "9999")
+	p := write(t, dir, "a:\n  cmd: echo ${PORT}\n")
+	cfgs, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfgs[0].Cmd != "echo 9999" {
+		t.Fatalf("real env should win: got %q", cfgs[0].Cmd)
+	}
+}
+
+func TestDotEnvParsing(t *testing.T) {
+	dir := t.TempDir()
+	writeEnvFile(t, dir, `
+# a full-line comment
+export FOO=bar
+
+BAZ="quoted double"
+QUX='quoted single'
+NOQUOTE=plain
+`)
+	p := write(t, dir, "a:\n  cmd: ${FOO} ${BAZ} ${QUX} ${NOQUOTE}\n")
+	cfgs, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfgs[0].Cmd != "bar quoted double quoted single plain" {
+		t.Fatalf("got %q", cfgs[0].Cmd)
+	}
+}
+
+// TestEnvFileFlagOverride covers LoadWithEnvFile, the entry point cmd/procs'
+// --env-file wires up: a path elsewhere, and "" disabling dotenv entirely.
+func TestEnvFileFlagOverride(t *testing.T) {
+	dir := t.TempDir()
+	writeEnvFile(t, dir, "PORT=9000\n") // must be ignored below
+	elsewhere := t.TempDir()
+	writeEnvFile(t, elsewhere, "PORT=7777\n")
+	p := write(t, dir, "a:\n  cmd: echo ${PORT}\n")
+
+	cfgs, err := LoadWithEnvFile(p, filepath.Join(elsewhere, ".env"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfgs[0].Cmd != "echo 7777" {
+		t.Fatalf("--env-file override not honoured: got %q", cfgs[0].Cmd)
+	}
+
+	cfgs, err = LoadWithEnvFile(p, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfgs[0].Cmd != "echo " {
+		t.Fatalf("--env-file \"\" must disable dotenv: got %q", cfgs[0].Cmd)
 	}
 }
 

@@ -171,7 +171,14 @@ func (p *Process) run(done chan struct{}) {
 
 	cmd := exec.Command(shell(), "-c", p.cfg.Cmd)
 	cmd.Dir = p.cfg.Cwd
-	cmd.Env = os.Environ()
+	// Precedence low to high (later entries win when a child looks up a
+	// duplicated key): .env, then procs' own real environment, then this
+	// process's own env: block — see docs/configuration.md.
+	cmd.Env = make([]string, 0, len(p.cfg.DotEnv)+len(p.cfg.Env)+16)
+	for k, v := range p.cfg.DotEnv {
+		cmd.Env = append(cmd.Env, k+"="+v)
+	}
+	cmd.Env = append(cmd.Env, os.Environ()...)
 	for k, v := range p.cfg.Env {
 		cmd.Env = append(cmd.Env, k+"="+v)
 	}

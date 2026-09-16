@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -17,8 +18,10 @@ import (
 )
 
 const usage = `usage:
-  procs [up] [-f procs.yaml] [--no-tui]   start everything (TUI by default)
-  procs ls  [-f procs.yaml]               list configured processes
+  procs [up] [-f procs.yaml] [--env-file path] [--no-tui]   start everything (TUI by default)
+  procs ls  [-f procs.yaml] [--env-file path]                list configured processes
+
+--env-file defaults to "<config dir>/.env"; --env-file "" disables it.
 `
 
 func main() {
@@ -32,24 +35,40 @@ func run(args []string) int {
 	}
 	fs := flag.NewFlagSet("procs "+sub, flag.ContinueOnError)
 	file := fs.String("f", "", "path to procs.yaml (default: search upward)")
+	envFile := fs.String("env-file", "", `path to .env (default: "<config dir>/.env"; "" disables it)`)
 	noTUI := fs.Bool("no-tui", false, "print merged logs to stdout instead of the TUI")
 	fs.Usage = func() { fmt.Fprint(os.Stderr, usage) }
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
+	envFileSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "env-file" {
+			envFileSet = true
+		}
+	})
 
 	switch sub {
 	case "ls":
-		return cmdLs(*file)
+		return cmdLs(*file, *envFile, envFileSet)
 	case "up":
-		return cmdUp(*file, *noTUI)
+		return cmdUp(*file, *envFile, envFileSet, *noTUI)
 	default:
 		fmt.Fprint(os.Stderr, usage)
 		return 2
 	}
 }
 
-func loadBackend(file string) (proc.Backend, string, error) {
+// resolveEnvFile applies --env-file's default: "<config dir>/.env" unless
+// the flag was explicitly passed (including as "", which disables loading).
+func resolveEnvFile(configPath, envFileFlag string, envFileSet bool) string {
+	if envFileSet {
+		return envFileFlag
+	}
+	return filepath.Join(filepath.Dir(configPath), ".env")
+}
+
+func loadBackend(file, envFileFlag string, envFileSet bool) (proc.Backend, string, error) {
 	if file == "" {
 		cwd, _ := os.Getwd()
 		found, err := config.Find(cwd)
@@ -58,7 +77,7 @@ func loadBackend(file string) (proc.Backend, string, error) {
 		}
 		file = found
 	}
-	cfgs, err := config.Load(file)
+	cfgs, err := config.LoadWithEnvFile(file, resolveEnvFile(file, envFileFlag, envFileSet))
 	if err != nil {
 		return nil, "", err
 	}
@@ -69,7 +88,7 @@ func loadBackend(file string) (proc.Backend, string, error) {
 	return m, file, nil
 }
 
-func cmdLs(file string) int {
+func cmdLs(file, envFileFlag string, envFileSet bool) int {
 	if file == "" {
 		cwd, _ := os.Getwd()
 		f, err := config.Find(cwd)
@@ -79,7 +98,7 @@ func cmdLs(file string) int {
 		}
 		file = f
 	}
-	cfgs, err := config.Load(file)
+	cfgs, err := config.LoadWithEnvFile(file, resolveEnvFile(file, envFileFlag, envFileSet))
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
@@ -130,8 +149,8 @@ func armForceExit(ctx context.Context) {
 	}()
 }
 
-func cmdUp(file string, noTUI bool) int {
-	be, path, err := loadBackend(file)
+func cmdUp(file, envFileFlag string, envFileSet, noTUI bool) int {
+	be, path, err := loadBackend(file, envFileFlag, envFileSet)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 2

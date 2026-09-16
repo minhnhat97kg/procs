@@ -15,7 +15,7 @@ web:
 ```
 
 ```
-procs            # find procs.yaml upward (stops at the git root), start all, open the TUI
+procs            # find procs.yaml upward (stops at $HOME), start all, open the TUI
 procs --no-tui   # merged logs on stdout, Ctrl+C stops everything
 procs ls         # show what would run
 ```
