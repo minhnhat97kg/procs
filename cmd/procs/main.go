@@ -86,9 +86,24 @@ func cmdLs(file string) int {
 	}
 	fmt.Printf("%-16s %-12s %-20s %s\n", "NAME", "RESTART", "DEPENDS_ON", "CMD")
 	for _, c := range cfgs {
-		fmt.Printf("%-16s %-12s %-20s %s\n", c.Name, c.Restart, strings.Join(c.DependsOn, ","), c.Cmd)
+		fmt.Printf("%-16s %-12s %-20s %s\n", c.Name, c.Restart, formatDependsOn(c.DependsOn), c.Cmd)
 	}
 	return 0
+}
+
+// formatDependsOn renders a process's dependencies for `procs ls`: a plain
+// name for the default (running) condition, name:condition otherwise — e.g.
+// "db,build:completed_successfully".
+func formatDependsOn(deps []proc.Dependency) string {
+	parts := make([]string, len(deps))
+	for i, d := range deps {
+		if d.Condition == "" || d.Condition == proc.DepRunning {
+			parts[i] = d.Name
+		} else {
+			parts[i] = d.Name + ":" + string(d.Condition)
+		}
+	}
+	return strings.Join(parts, ",")
 }
 
 // signalContext is cancelled on SIGINT/SIGTERM.

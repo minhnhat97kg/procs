@@ -20,12 +20,18 @@ import (
 const FileName = "procs.yaml"
 
 type entry struct {
-	Cmd       string            `yaml:"cmd"`
-	Cwd       string            `yaml:"cwd"`
-	Env       map[string]string `yaml:"env"`
-	DependsOn []string          `yaml:"depends_on"`
-	Restart   string            `yaml:"restart"`
-	StopGrace string            `yaml:"stop_grace"`
+	Cmd string            `yaml:"cmd"`
+	Cwd string            `yaml:"cwd"`
+	Env map[string]string `yaml:"env"`
+	// DependsOn is decoded as a raw node, not []string or a map, because it
+	// accepts two shapes: a plain list of names (`[db, cache]`, all
+	// DepRunning) or a map of name to {condition}. Only the map form needs
+	// order preserved through yaml.Node — same trick Load already uses for
+	// the top-level process map — since a Go map decoded directly would
+	// randomise the tree in internal/ui/tree.go between renders.
+	DependsOn yaml.Node `yaml:"depends_on"`
+	Restart   string    `yaml:"restart"`
+	StopGrace string    `yaml:"stop_grace"`
 }
 
 // Find walks up from start until it finds procs.yaml. It does not look above
@@ -101,10 +107,14 @@ func toConfig(name string, e entry, base string) (proc.Config, error) {
 	if e.Cmd == "" {
 		return proc.Config{}, errors.New("cmd is required")
 	}
+	deps, err := parseDependsOn(&e.DependsOn)
+	if err != nil {
+		return proc.Config{}, err
+	}
 	c := proc.Config{
 		Name:      name,
 		Cmd:       expandBraced(e.Cmd),
-		DependsOn: e.DependsOn,
+		DependsOn: deps,
 		Restart:   proc.RestartNo,
 		StopGrace: proc.DefaultStopGrace,
 		Env:       map[string]string{},
@@ -135,6 +145,60 @@ func toConfig(name string, e entry, base string) (proc.Config, error) {
 		c.StopGrace = d
 	}
 	return c, nil
+}
+
+// parseDependsOn accepts either shape of depends_on:
+//
+//	depends_on: [db, cache]                       # list: all DepRunning
+//	depends_on:                                    # map: per-name condition
+//	  db: { condition: running }
+//	  migrate: { condition: completed }
+//
+// The map is walked via n.Content pairs (key node, value node, in file
+// order) rather than decoded into a Go map, so the result keeps the file's
+// order — internal/ui/tree.go nests a process under DependsOn[0], and a map
+// decoded directly would randomise that between renders.
+//
+// healthy is deliberately not accepted: it needs a readiness probe procs
+// does not have, so a config that names it is rejected here rather than
+// silently treated as one of the three real conditions.
+func parseDependsOn(n *yaml.Node) ([]proc.Dependency, error) {
+	switch n.Kind {
+	case 0: // depends_on omitted entirely
+		return nil, nil
+	case yaml.SequenceNode:
+		var names []string
+		if err := n.Decode(&names); err != nil {
+			return nil, fmt.Errorf("depends_on: %w", err)
+		}
+		return proc.RunningDeps(names...), nil
+	case yaml.MappingNode:
+		deps := make([]proc.Dependency, 0, len(n.Content)/2)
+		for i := 0; i < len(n.Content); i += 2 {
+			depName := n.Content[i].Value
+			var v struct {
+				Condition string `yaml:"condition"`
+			}
+			dec := yaml.NewDecoder(nodeReader(n.Content[i+1]))
+			dec.KnownFields(true)
+			if err := dec.Decode(&v); err != nil {
+				return nil, fmt.Errorf("depends_on %s: %s", depName, unknownField(err))
+			}
+			cond := proc.DepRunning
+			if v.Condition != "" {
+				switch proc.Condition(v.Condition) {
+				case proc.DepRunning, proc.DepCompleted, proc.DepCompletedSuccessfully:
+					cond = proc.Condition(v.Condition)
+				default:
+					return nil, fmt.Errorf("depends_on %s: condition must be one of running, completed, completed_successfully", depName)
+				}
+			}
+			deps = append(deps, proc.Dependency{Name: depName, Condition: cond})
+		}
+		return deps, nil
+	default:
+		return nil, errors.New("depends_on must be a list of names or a map of name to condition")
+	}
 }
 
 // expandBraced substitutes ${VAR} from the environment and leaves every other

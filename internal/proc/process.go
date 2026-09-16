@@ -372,44 +372,73 @@ func (p *Process) Stop() error {
 	return nil
 }
 
-// waitRunning waits until p has reached Running (at any point since this
-// call started) or is stopped by the user, returning whether it reached
-// Running. A one-shot Ready() latch cannot be used here: after a restart it
-// is already closed, so a dependent waiting on it would spawn before this
-// process actually came back up — depends_on would silently stop meaning
-// anything after the first start.
+// waitFor waits until p satisfies cond, or gives up, returning whether it was
+// satisfied and — only when it was not satisfied *and* the reason is worth
+// surfacing to a human — a message describing why. A one-shot Ready() latch
+// cannot be used for DepRunning here: after a restart it is already closed,
+// so a dependent waiting on it would spawn before this process actually came
+// back up — depends_on would silently stop meaning anything after the first
+// start.
 //
 // A level check alone (just comparing p.state to Running on each poll) is
-// also insufficient: a flapping dependency (e.g. restart:always crashing
-// faster than it can be observed) can run for less than the 20ms poll
-// interval, so every single poll can land while it is Pending/Failed/back to
-// Starting again and never once catch it mid-Running — parking the
-// dependent forever even though the dependency did, repeatedly, reach
-// Running. runningGen turns this from a level check into an edge check: it
-// is bumped under p.mu inside setState every time the new state is Running,
-// so comparing against the generation read at entry catches the edge even
-// when the level itself was never observed.
+// also insufficient for DepRunning: a flapping dependency (e.g.
+// restart:always crashing faster than it can be observed) can run for less
+// than the 20ms poll interval, so every single poll can land while it is
+// Pending/Failed/back to Starting again and never once catch it mid-Running
+// — parking the dependent forever even though the dependency did, repeatedly,
+// reach Running. runningGen turns this from a level check into an edge
+// check: it is bumped under p.mu inside setState every time the new state is
+// Running, so comparing against the generation read at entry catches the
+// edge even when the level itself was never observed.
 //
-// There is no deadline: a dependency that is never started leaves the
-// caller's waiter goroutine parked here forever (see Manager.Start's comment
-// on why that leak is bounded by Manager.Close).
-func (p *Process) waitRunning(closed <-chan struct{}) bool {
+// The same counter doubles as "has run at least once" for the two completion
+// conditions: gen > 0 means setState(Running) has fired for this process at
+// least one time, which is the cheapest available fact that distinguishes "a
+// process that finished" from "a process that never started" — both of
+// which are otherwise State Pending-adjacent. A process whose very first run
+// fails to spawn (never reaches Running) is the one edge case this misses:
+// it will never satisfy DepCompleted/DepCompletedSuccessfully either, which
+// is an acceptable reading of "has run" for a one-shot task.
+//
+// There is no deadline for DepRunning or an as-yet-unfinished completion
+// condition: a dependency that is never started, or never finishes, leaves
+// the caller's waiter goroutine parked here forever (see Manager.Start's
+// comment on why that leak is bounded by Manager.Close). A
+// DepCompletedSuccessfully dependency that ends up Failed is different: that
+// is permanently unsatisfiable, so this returns immediately rather than
+// polling for something that can never become true.
+func (p *Process) waitFor(cond Condition, closed <-chan struct{}) (ok bool, unmet string) {
 	p.mu.Lock()
 	startGen := p.runningGen
 	p.mu.Unlock()
 	for {
 		p.mu.Lock()
-		state, stopped, gen := p.state, p.userStopped, p.runningGen
+		state, stopped, gen, exit, name := p.state, p.userStopped, p.runningGen, p.exit, p.cfg.Name
 		p.mu.Unlock()
-		if state == Running || gen > startGen {
-			return true
+
+		switch cond {
+		case DepCompleted:
+			if gen > 0 && (state == Stopped || state == Failed) {
+				return true, ""
+			}
+		case DepCompletedSuccessfully:
+			if gen > 0 && state == Stopped && exit == 0 {
+				return true, ""
+			}
+			if gen > 0 && state == Failed {
+				return false, fmt.Sprintf("%s: exited %d, want completed_successfully", name, exit)
+			}
+		default: // DepRunning
+			if state == Running || gen > startGen {
+				return true, ""
+			}
 		}
 		if stopped {
-			return false
+			return false, ""
 		}
 		select {
 		case <-closed:
-			return false
+			return false, ""
 		case <-time.After(20 * time.Millisecond):
 		}
 	}
@@ -440,7 +469,7 @@ func (p *Process) Snapshot() Snapshot {
 		Exit:      p.exit,
 		Restarts:  p.restarts,
 		Since:     p.since,
-		DependsOn: append([]string(nil), p.cfg.DependsOn...),
+		DependsOn: DependencyNames(p.cfg.DependsOn),
 		CPU:       p.cpu,
 		RSS:       p.rss,
 		Cmd:       p.cfg.Cmd,

@@ -27,6 +27,37 @@ const (
 	RestartAlways    RestartPolicy = "always"
 )
 
+// Condition is what a Dependency requires of the process it names before its
+// dependent may start. Deliberately three, not four: a "healthy" condition
+// needs a readiness probe procs does not have, so internal/config rejects it
+// at load rather than silently treating it as one of these.
+type Condition string
+
+const (
+	// DepRunning is the default and today's only behaviour: the dependency's
+	// state is Running, observed edge-wise (see Process.waitFor) so a
+	// dependency that flaps faster than the poll interval is still caught.
+	DepRunning Condition = "running"
+	// DepCompleted is satisfied once the dependency has run and exited, at
+	// Stopped or Failed, whatever the exit status. A process that has never
+	// started does not satisfy it.
+	DepCompleted Condition = "completed"
+	// DepCompletedSuccessfully is satisfied only by an exit-0 Stopped run; a
+	// Failed dependency never satisfies it, no matter how long you wait.
+	DepCompletedSuccessfully Condition = "completed_successfully"
+)
+
+// Dependency is one depends_on edge: a name plus the condition that must
+// hold before the dependent may start. DependsOn is an ordered slice, not a
+// map, because internal/ui/tree.go nests a process under DependsOn[0] — the
+// order must follow the config file (internal/config decodes the map form
+// through yaml.Node to preserve it; a Go map iterated directly would
+// randomise the tree between renders).
+type Dependency struct {
+	Name      string
+	Condition Condition
+}
+
 const (
 	DefaultStopGrace = 10 * time.Second
 	DefaultLogLines  = 5000
@@ -37,7 +68,7 @@ type Config struct {
 	Cmd       string // run via $SHELL -c
 	Cwd       string
 	Env       map[string]string
-	DependsOn []string
+	DependsOn []Dependency
 	Restart   RestartPolicy
 	StopGrace time.Duration
 }
@@ -77,4 +108,33 @@ type Event struct {
 	Name  string
 	State State  // StateChanged
 	Line  string // LogLine
+}
+
+// RunningDeps builds the list form's Dependency slice — every name defaulted
+// to DepRunning, in the order given. internal/config uses it for the plain
+// `depends_on: [a, b]` form; tests use it to avoid spelling out Condition on
+// every literal.
+func RunningDeps(names ...string) []Dependency {
+	if names == nil {
+		return nil
+	}
+	deps := make([]Dependency, len(names))
+	for i, n := range names {
+		deps[i] = Dependency{Name: n, Condition: DepRunning}
+	}
+	return deps
+}
+
+// DependencyNames extracts just the names, in order — used wherever only the
+// graph shape (not the condition) matters: cycle detection, dependents(),
+// depths().
+func DependencyNames(deps []Dependency) []string {
+	if deps == nil {
+		return nil
+	}
+	out := make([]string, len(deps))
+	for i, d := range deps {
+		out[i] = d.Name
+	}
+	return out
 }

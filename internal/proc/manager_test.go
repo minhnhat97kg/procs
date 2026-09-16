@@ -17,7 +17,7 @@ func TestNewRejectsDuplicate(t *testing.T) {
 }
 
 func TestNewRejectsUnknownDependency(t *testing.T) {
-	_, err := New([]Config{{Name: "web", Cmd: "true", DependsOn: []string{"apy"}}})
+	_, err := New([]Config{{Name: "web", Cmd: "true", DependsOn: RunningDeps("apy")}})
 	if err == nil || !strings.Contains(err.Error(), `depends_on "apy"`) {
 		t.Fatalf("err=%v", err)
 	}
@@ -25,8 +25,8 @@ func TestNewRejectsUnknownDependency(t *testing.T) {
 
 func TestNewRejectsCycle(t *testing.T) {
 	_, err := New([]Config{
-		{Name: "a", Cmd: "true", DependsOn: []string{"b"}},
-		{Name: "b", Cmd: "true", DependsOn: []string{"a"}},
+		{Name: "a", Cmd: "true", DependsOn: RunningDeps("b")},
+		{Name: "b", Cmd: "true", DependsOn: RunningDeps("a")},
 	})
 	if err == nil || !strings.Contains(err.Error(), "cycle") {
 		t.Fatalf("err=%v", err)
@@ -70,7 +70,7 @@ func TestStopAllStopsEverything(t *testing.T) {
 	skipOnWindows(t)
 	m, _ := New([]Config{
 		{Name: "a", Cmd: "sleep 100"},
-		{Name: "b", Cmd: "sleep 100", DependsOn: []string{"a"}},
+		{Name: "b", Cmd: "sleep 100", DependsOn: RunningDeps("a")},
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -146,9 +146,9 @@ func TestSubscribeReceivesAndDropsWhenSlow(t *testing.T) {
 func dbApiWebWorker() []Config {
 	return []Config{
 		{Name: "db", Cmd: "sleep 100"},
-		{Name: "api", Cmd: "sleep 100", DependsOn: []string{"db"}},
-		{Name: "web", Cmd: "sleep 100", DependsOn: []string{"api"}},
-		{Name: "worker", Cmd: "sleep 100", DependsOn: []string{"api"}},
+		{Name: "api", Cmd: "sleep 100", DependsOn: RunningDeps("db")},
+		{Name: "web", Cmd: "sleep 100", DependsOn: RunningDeps("api")},
+		{Name: "worker", Cmd: "sleep 100", DependsOn: RunningDeps("api")},
 		{Name: "cache", Cmd: "sleep 100"},
 	}
 }
@@ -243,9 +243,9 @@ func TestStopCascadeDiamond(t *testing.T) {
 	skipOnWindows(t)
 	m, err := New([]Config{
 		{Name: "a", Cmd: "sleep 100"},
-		{Name: "b", Cmd: "sleep 100", DependsOn: []string{"a"}},
-		{Name: "c", Cmd: "sleep 100", DependsOn: []string{"a"}},
-		{Name: "d", Cmd: "sleep 100", DependsOn: []string{"b", "c"}},
+		{Name: "b", Cmd: "sleep 100", DependsOn: RunningDeps("a")},
+		{Name: "c", Cmd: "sleep 100", DependsOn: RunningDeps("a")},
+		{Name: "d", Cmd: "sleep 100", DependsOn: RunningDeps("b", "c")},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -317,7 +317,7 @@ func TestStopCascadeDefeatsRestartAlways(t *testing.T) {
 
 	m, err := New([]Config{
 		{Name: "db", Cmd: "sleep 100"},
-		{Name: "api", Cmd: "sleep 100", DependsOn: []string{"db"}, Restart: RestartAlways},
+		{Name: "api", Cmd: "sleep 100", DependsOn: RunningDeps("db"), Restart: RestartAlways},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -412,7 +412,7 @@ func TestDependsOnHonouredOnRestart(t *testing.T) {
 	skipOnWindows(t)
 	m, err := New([]Config{
 		{Name: "db", Cmd: "sleep 100"},
-		{Name: "api", Cmd: "sleep 100", DependsOn: []string{"db"}},
+		{Name: "api", Cmd: "sleep 100", DependsOn: RunningDeps("db")},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -472,8 +472,8 @@ func TestStartCascadesToDependencies(t *testing.T) {
 	skipOnWindows(t)
 	m, err := New([]Config{
 		{Name: "db", Cmd: "sleep 100"},
-		{Name: "api", Cmd: "sleep 100", DependsOn: []string{"db"}},
-		{Name: "web", Cmd: "sleep 100", DependsOn: []string{"api"}},
+		{Name: "api", Cmd: "sleep 100", DependsOn: RunningDeps("db")},
+		{Name: "web", Cmd: "sleep 100", DependsOn: RunningDeps("api")},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -534,7 +534,7 @@ func TestAutoRestartDoesNotCascade(t *testing.T) {
 
 	m, err := New([]Config{
 		{Name: "db", Cmd: "sleep 100"},
-		{Name: "dependent", Cmd: "exit 1", DependsOn: []string{"db"}, Restart: RestartOnFailure},
+		{Name: "dependent", Cmd: "exit 1", DependsOn: RunningDeps("db"), Restart: RestartOnFailure},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -595,7 +595,7 @@ func TestRestartCascadeWideFanOutConfigOrderLast(t *testing.T) {
 	const n = 40
 	var cfgs []Config
 	for i := 0; i < n; i++ {
-		cfgs = append(cfgs, Config{Name: fmt.Sprintf("w%02d", i), Cmd: "sleep 100", DependsOn: []string{"db"}})
+		cfgs = append(cfgs, Config{Name: fmt.Sprintf("w%02d", i), Cmd: "sleep 100", DependsOn: RunningDeps("db")})
 	}
 	cfgs = append(cfgs, Config{Name: "db", Cmd: "sleep 100"}) // declared last, on purpose
 	m, err := New(cfgs)
@@ -655,7 +655,7 @@ func TestStartDoesNotStackWaiters(t *testing.T) {
 	skipOnWindows(t)
 	m, err := New([]Config{
 		{Name: "down", Cmd: "true", Cwd: "/definitely/not/here"}, // spawn fails, stays Failed forever
-		{Name: "dependent", Cmd: "sleep 100", DependsOn: []string{"down"}},
+		{Name: "dependent", Cmd: "sleep 100", DependsOn: RunningDeps("down")},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -688,7 +688,7 @@ func TestManagerCloseReleasesWaiters(t *testing.T) {
 	skipOnWindows(t)
 	m, err := New([]Config{
 		{Name: "down", Cmd: "true", Cwd: "/definitely/not/here"},
-		{Name: "dependent", Cmd: "sleep 100", DependsOn: []string{"down"}},
+		{Name: "dependent", Cmd: "sleep 100", DependsOn: RunningDeps("down")},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -741,7 +741,7 @@ func TestStartRacingCloseIsRaceFree(t *testing.T) {
 	for i := 0; i < 300; i++ {
 		m, err := New([]Config{
 			{Name: "down", Cmd: "sleep 100"},
-			{Name: "dependent", Cmd: "sleep 100", DependsOn: []string{"down"}},
+			{Name: "dependent", Cmd: "sleep 100", DependsOn: RunningDeps("down")},
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -779,7 +779,7 @@ func TestRestartToleratesAlreadyStartingMember(t *testing.T) {
 	skipOnWindows(t)
 	m, err := New([]Config{
 		{Name: "db", Cmd: "sleep 100"},
-		{Name: "w", Cmd: "sleep 100", DependsOn: []string{"db"}},
+		{Name: "w", Cmd: "sleep 100", DependsOn: RunningDeps("db")},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -855,7 +855,7 @@ func TestStartDuringWaiterExitIsNotSwallowed(t *testing.T) {
 	skipOnWindows(t)
 	m, err := New([]Config{
 		{Name: "db", Cmd: "sleep 100"},
-		{Name: "w", Cmd: "sleep 100", DependsOn: []string{"db"}},
+		{Name: "w", Cmd: "sleep 100", DependsOn: RunningDeps("db")},
 	})
 	if err != nil {
 		t.Fatal(err)

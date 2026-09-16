@@ -295,7 +295,7 @@ func TestStopReturnsWhenDescendantHoldsPty(t *testing.T) {
 // must hand back a copy of the config's DependsOn slice, not the slice
 // itself, so a caller (the UI) can never mutate config state through it.
 func TestSnapshotCopiesDependsOn(t *testing.T) {
-	cfg := Config{Name: "web", DependsOn: []string{"api", "cache"}}
+	cfg := Config{Name: "web", DependsOn: RunningDeps("api", "cache")}
 	p := newProcess(cfg, func(Event) {})
 
 	got := p.Snapshot().DependsOn
@@ -304,7 +304,7 @@ func TestSnapshotCopiesDependsOn(t *testing.T) {
 	}
 
 	got[0] = "mutated"
-	if p.cfg.DependsOn[0] != "api" {
+	if p.cfg.DependsOn[0].Name != "api" {
 		t.Fatalf("mutating the snapshot's slice mutated the config: %v", p.cfg.DependsOn)
 	}
 }
@@ -360,7 +360,7 @@ func TestSnapshotCarriesMetricsAndConfig(t *testing.T) {
 func TestWaitRunningSurvivesFlappingDependency(t *testing.T) {
 	p := newProcess(Config{Name: "flaky"}, func(Event) {})
 	done := make(chan bool, 1)
-	go func() { done <- p.waitRunning(nil) }()
+	go func() { ok, _ := p.waitFor(DepRunning, nil); done <- ok }()
 
 	// Let waitRunning take its first (Pending, not stopped) reading and
 	// settle into its 20ms poll sleep before flapping through Running.

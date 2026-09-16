@@ -77,8 +77,8 @@ func New(cfgs []Config) (*Manager, error) {
 	}
 	for _, c := range cfgs {
 		for _, d := range c.DependsOn {
-			if _, ok := m.procs[d]; !ok {
-				return nil, fmt.Errorf("%s: depends_on %q does not exist", c.Name, d)
+			if _, ok := m.procs[d.Name]; !ok {
+				return nil, fmt.Errorf("%s: depends_on %q does not exist", c.Name, d.Name)
 			}
 		}
 	}
@@ -107,7 +107,8 @@ func (m *Manager) findCycle() []string {
 	visit = func(n string) []string {
 		color[n] = grey
 		path = append(path, n)
-		for _, d := range m.procs[n].cfg.DependsOn {
+		for _, dep := range m.procs[n].cfg.DependsOn {
+			d := dep.Name
 			switch color[d] {
 			case grey:
 				for i, p := range path {
@@ -187,7 +188,11 @@ func (m *Manager) Start(name string) error {
 	if _, err := m.get(name); err != nil {
 		return err
 	}
-	m.startSet(m.dependencies(name))
+	// skipSatisfied: only Start's upward cascade may leave an
+	// already-finished one-shot dependency alone (see skipStart). Restart's
+	// downward cascade always re-runs every member — restarting a
+	// dependency directly is the user asking, not something to second-guess.
+	m.startSet(m.dependencies(name), true)
 	return nil
 }
 
@@ -196,7 +201,15 @@ func (m *Manager) Start(name string) error {
 // startOne. Shared by Start (set = name's upward dependency closure) and
 // Restart (set = name's downward dependent closure, already stopped by the
 // time this runs).
-func (m *Manager) startSet(set map[string]bool) {
+//
+// skipSatisfied, when true, leaves a member alone instead of starting it if
+// every one of its requesters within set imposes a completion condition
+// (DepCompleted/DepCompletedSuccessfully) that the member already satisfies
+// right now — an already-finished one-shot must not be re-run just because
+// something that depends on it is starting (see skipStart). Restart passes
+// false: it is an explicit ask to re-run everything in its cascade,
+// including a one-shot dependency.
+func (m *Manager) startSet(set map[string]bool, skipSatisfied bool) {
 	// Every member of set may still carry a userStopped latch (Restart just
 	// set one via stopLevels; a member could also have been independently
 	// user-stopped earlier). Clear the whole set up front: a dependent's
@@ -217,6 +230,9 @@ func (m *Manager) startSet(set map[string]bool) {
 			if depth[n] != lvl || !set[n] {
 				continue
 			}
+			if skipSatisfied && m.skipStart(n, set) {
+				continue
+			}
 			if m.testBeforeSetStart != nil {
 				m.testBeforeSetStart(n)
 			}
@@ -232,6 +248,65 @@ func (m *Manager) startSet(set map[string]bool) {
 			_ = m.startOne(n)
 		}
 	}
+}
+
+// dependencyConditions returns the condition every member of set that
+// directly depends on name imposes on it — e.g. if two members in set each
+// depend on "build" with completed_successfully, this returns
+// [DepCompletedSuccessfully, DepCompletedSuccessfully]. Empty when nothing in
+// set names it, which is always true of name's own Start target (a cycle
+// would be required for anything in its own upward closure to depend back on
+// it, and New rejects cycles).
+func (m *Manager) dependencyConditions(name string, set map[string]bool) []Condition {
+	var conds []Condition
+	for n := range set {
+		for _, d := range m.procs[n].cfg.DependsOn {
+			if d.Name == name {
+				conds = append(conds, d.Condition)
+			}
+		}
+	}
+	return conds
+}
+
+// skipStart reports whether n should be left alone rather than started, as
+// part of starting set: every requester of n within set must want a
+// completion condition (DepRunning always forces a start attempt — a
+// Stopped/Failed process is not running, no matter how the graph got here),
+// and n must already be in a state that satisfies every one of them. A
+// requester-free n (nothing in set depends on it — true of the Start target
+// itself, and of any member with no dependents in this cascade) is never
+// skipped.
+func (m *Manager) skipStart(n string, set map[string]bool) bool {
+	conds := m.dependencyConditions(n, set)
+	if len(conds) == 0 {
+		return false
+	}
+	p, err := m.get(n)
+	if err != nil {
+		return false
+	}
+	p.mu.Lock()
+	state, exit, gen := p.state, p.exit, p.runningGen
+	p.mu.Unlock()
+	if gen == 0 {
+		return false // never run: cannot possibly satisfy a completion condition yet
+	}
+	for _, c := range conds {
+		switch c {
+		case DepCompleted:
+			if !(state == Stopped || state == Failed) {
+				return false
+			}
+		case DepCompletedSuccessfully:
+			if !(state == Stopped && exit == 0) {
+				return false
+			}
+		default: // DepRunning
+			return false
+		}
+	}
+	return true
 }
 
 // startOne spawns name's own process once its own (immediate) dependencies
@@ -296,13 +371,24 @@ func (m *Manager) startOne(name string) error {
 		for {
 			ok := true
 			for _, d := range deps {
-				dp, err := m.get(d)
+				dp, err := m.get(d.Name)
 				if err != nil {
 					ok = false
 					break
 				}
-				if !dp.waitRunning(m.closed) {
-					ok = false // dependency was stopped by the user, or the manager closed
+				satisfied, unmet := dp.waitFor(d.Condition, m.closed)
+				if !satisfied {
+					ok = false // dependency was stopped by the user, the manager closed, or (unmet != "") permanently unsatisfiable
+					if unmet != "" {
+						// The single worst failure mode here is a process
+						// that silently never starts: a completed_successfully
+						// dependency that ended up Failed can never satisfy
+						// that condition, so say so in the dependent's own
+						// log rather than leaving it parked with no
+						// explanation (the same channel a spawn failure
+						// uses — see Process.logf).
+						p.logf("procs: %s", unmet)
+					}
 					break
 				}
 			}
@@ -367,7 +453,7 @@ func (m *Manager) depths() (depth map[string]int, maxDepth int) {
 		}
 		best := 0
 		for _, dep := range m.procs[n].cfg.DependsOn {
-			if x := d(dep) + 1; x > best {
+			if x := d(dep.Name) + 1; x > best {
 				best = x
 			}
 		}
@@ -433,7 +519,7 @@ func (m *Manager) reverseDeps() map[string][]string {
 	rev := map[string][]string{}
 	for _, n := range m.order {
 		for _, d := range m.procs[n].cfg.DependsOn {
-			rev[d] = append(rev[d], n)
+			rev[d.Name] = append(rev[d.Name], n)
 		}
 	}
 	return rev
@@ -450,7 +536,7 @@ func (m *Manager) dependents(name string) map[string]bool {
 // the set a Start of name must cascade up to, mirroring dependents' downward
 // direction. Cycle-free by construction: New rejects dependency cycles.
 func (m *Manager) dependencies(name string) map[string]bool {
-	return closure(name, func(n string) []string { return m.procs[n].cfg.DependsOn })
+	return closure(name, func(n string) []string { return DependencyNames(m.procs[n].cfg.DependsOn) })
 }
 
 // Stop stops name and every process that transitively depends on it,
@@ -485,7 +571,7 @@ func (m *Manager) Restart(name string) error {
 	p.restarts++
 	p.mu.Unlock()
 
-	m.startSet(set)
+	m.startSet(set, false)
 	return nil
 }
 
