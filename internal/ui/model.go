@@ -48,6 +48,9 @@ type model struct {
 	// or config.ChartBlocks); empty behaves as ChartBraille, so zero-value
 	// model (existing tests calling New directly) keeps working.
 	chart string
+	// zoom scales the Metrics charts to the selected process's own peak
+	// instead of the machine's capacity; see metricsContent.
+	zoom bool
 
 	procs    []proc.Snapshot
 	visible  []int    // indexes into procs, in tree row order (or filtered flat order)
@@ -485,6 +488,16 @@ func (m model) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		// nothing from the list is a trap. Neither digit is bound elsewhere.
 		m.mainView = paneView(k.String()[0] - '1')
 		m.dirty = true
+
+	case "z":
+		// Metrics only: swap the charts between the host's full capacity and
+		// the selected process's own peak. Gated on the view (unlike the tab
+		// keys) because it has no meaning outside it, and "z" is free in
+		// every other context.
+		if m.mainView == viewMetrics {
+			m.zoom = !m.zoom
+			m.dirty = true
+		}
 
 	case "i":
 		// Cycles Logs -> Info -> Metrics -> Logs. Like the digits above this

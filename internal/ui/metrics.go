@@ -41,7 +41,7 @@ func (m model) metricsContentFor(innerW, innerH int) string {
 	if mode == "" {
 		mode = config.ChartBraille
 	}
-	content := metricsContent(sel, m.history, max(1, innerW), max(1, innerH), mode)
+	content := metricsContent(sel, m.history, max(1, innerW), max(1, innerH), mode, m.zoom)
 	if sel.State != proc.Running && sel.State != proc.Starting {
 		// A stopped/failed process still shows its history, dimmed — each
 		// line individually, so the dim style's own reset code can't bleed
@@ -61,19 +61,36 @@ func (m model) metricsContentFor(innerW, innerH int) string {
 // shrink to metricsMinRows rows, then the timeline caption and MEM's axis
 // labels go, then the charts disappear leaving just the two header lines
 // (which always carry their gauge).
-func metricsContent(sel proc.Snapshot, hist []proc.Sample, innerW, innerH int, mode string) string {
+func metricsContent(sel proc.Snapshot, hist []proc.Sample, innerW, innerH int, mode string, zoom bool) string {
 	cpuVals, rssVals := make([]float64, len(hist)), make([]float64, len(hist))
 	for i, s := range hist {
 		cpuVals[i] = s.CPU
 		rssVals[i] = float64(s.RSS)
 	}
-	// CPU's scale is max(100, peak): a multi-core process legitimately
-	// exceeds 100% and must not be clipped. RSS has no such floor.
-	cpuScale := maxOf(cpuVals)
+	// Both charts are scaled against the whole machine rather than the
+	// series' own peak, so a chart's height means "share of this box" and
+	// stays comparable between processes and over time. See hostscale.go.
+	//
+	// zoom gives back the series' own peak for the one job the host scale is
+	// bad at: watching a shape rather than a share. A JVM creeping from
+	// 400M to 2.6G is the reason to have charts at all, and against 30G of
+	// RAM that climb is four pixels. Zoomed, it fills the pane — at the
+	// cost of two processes' charts no longer meaning the same thing.
+	host := hostCPUPercent()
+	if zoom {
+		host = 0
+	}
+	cpuScale := chartScale(host, maxOf(cpuVals))
 	if cpuScale < 100 {
+		// One fully busy core is the smallest scale worth drawing, even on
+		// a single-core box with an idle process.
 		cpuScale = 100
 	}
-	rssScale := maxOf(rssVals)
+	hostMem := hostMemBytes()
+	if zoom {
+		hostMem = 0
+	}
+	rssScale := chartScale(hostMem, maxOf(rssVals))
 
 	cpuHeader := metricHeader("CPU", sel.CPU, cpuScale, formatCPUCompactTrim, innerW)
 	rssHeader := metricHeader("MEM", float64(sel.RSS), rssScale, formatMBCompactTrim, innerW)
@@ -251,6 +268,13 @@ func braillePlot(vals []float64, scale float64, plotWidth, rows int) [][]string 
 			return 0
 		}
 		l := int(math.Round(v / scale * float64(totalDots)))
+		if l == 0 && v > 0 {
+			// Scaling against the whole machine puts an ordinary process
+			// far below one dot's worth. Rounding that to nothing draws an
+			// empty pane, which reads as "no data" rather than "quiet" —
+			// so any non-zero sample keeps the baseline dot lit.
+			l = 1
+		}
 		return clampInt(l, 0, totalDots)
 	}
 
@@ -367,6 +391,9 @@ func blockPlot(vals []float64, scale float64, plotWidth, rows int) [][]string {
 		idx := 0
 		if scale > 0 {
 			idx = clampInt(int(math.Round(ratio*float64(len(blockLevels)-1))), 0, len(blockLevels)-1)
+			if idx == 0 && val > 0 {
+				idx = 1 // see dotLevel: a quiet process is not no data
+			}
 		}
 		line[pad+i] = levelColor(ratio).Render(string(blockLevels[idx]))
 	}

@@ -140,7 +140,7 @@ func TestMetricsNoNaNOrInf(t *testing.T) {
 	for name, hist := range histories {
 		for _, mode := range []string{config.ChartBraille, config.ChartBlocks} {
 			t.Run(name+"/"+mode, func(t *testing.T) {
-				out := metricsContent(sel, hist, 100, 20, mode)
+				out := metricsContent(sel, hist, 100, 20, mode, false)
 				assertClean(t, out)
 			})
 		}
@@ -159,7 +159,7 @@ func TestMetricsFitsWidth(t *testing.T) {
 
 	for _, w := range []int{40, 60, 120, 200} {
 		for _, mode := range []string{config.ChartBraille, config.ChartBlocks} {
-			out := metricsContent(sel, hist, w, 20, mode)
+			out := metricsContent(sel, hist, w, 20, mode, false)
 			for i, line := range strings.Split(out, "\n") {
 				if lw := lipgloss.Width(line); lw > w {
 					t.Fatalf("mode=%s w=%d line %d is %d cells wide: %q", mode, w, i, lw, line)
@@ -208,7 +208,7 @@ func TestMetricsShortPaneDegrades(t *testing.T) {
 	sel := proc.Snapshot{Name: "api", State: proc.Running, CPU: 29, RSS: 29 * 1024 * 1024}
 
 	for h := 20; h >= -1; h-- {
-		out := metricsContent(sel, hist, 80, h, config.ChartBraille)
+		out := metricsContent(sel, hist, 80, h, config.ChartBraille, false)
 		lines := strings.Split(out, "\n")
 		switch {
 		case h >= 2*metricsMinRows+3:
@@ -308,5 +308,97 @@ func TestDotMaskNoDivideByZero(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// TestChartScaleUsesTheHostNotThePeak pins the rule that makes two charts
+// comparable: full scale is the machine's capacity, and the series' own peak
+// only takes over when it would otherwise be clipped off the top.
+func TestChartScaleUsesTheHostNotThePeak(t *testing.T) {
+	tests := []struct {
+		name       string
+		host, peak float64
+		want       float64
+	}{
+		{"idle process on a big box scales to the box", 3200, 40, 3200},
+		{"busy process still scales to the box", 3200, 2900, 3200},
+		{"a peak above the host is not clipped", 3200, 4000, 4000},
+		{"no host figure falls back to the peak", 0, 512, 512},
+		{"equal is not above", 3200, 3200, 3200},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := chartScale(tc.host, tc.peak); got != tc.want {
+				t.Fatalf("chartScale(%v, %v) = %v, want %v", tc.host, tc.peak, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestMetricsChartsAreHostScaled: under peak scaling every series was
+// normalised to its own maximum, so a process pinning 16 cores and one
+// pinning all 32 drew byte-identical charts — both full height. Against a
+// host scale they must differ, and the 16-core one must sit at half height.
+func TestMetricsChartsAreHostScaled(t *testing.T) {
+	old := hostCPUPercent
+	hostCPUPercent = func() float64 { return 3200 } // a 32-core box
+	t.Cleanup(func() { hostCPUPercent = old })
+
+	render := func(cpu float64) string {
+		hist := make([]proc.Sample, 40)
+		for i := range hist {
+			hist[i] = proc.Sample{CPU: cpu, RSS: 1 << 20}
+		}
+		return metricsContent(proc.Snapshot{Name: "p", CPU: cpu}, hist, 80, 20, "braille", false)
+	}
+	half, full := render(1600), render(3200)
+	if half == full {
+		t.Fatal("16 cores and 32 cores drew identical charts: each series is still normalised to its own peak")
+	}
+	// Both are flat lines, so "full height" is exactly the count of solid
+	// cells: saturating the box must draw strictly more of them.
+	if hf, ff := strings.Count(half, "⣿"), strings.Count(full, "⣿"); hf >= ff {
+		t.Errorf("solid cells: half-box %d, full-box %d — want strictly fewer for half\nhalf:\n%s\nfull:\n%s", hf, ff, half, full)
+	}
+}
+
+// TestZoomFallsBackToPeakScaling: the host scale is what makes two charts
+// comparable, but it is bad at the one job charts are for — watching a JVM
+// creep from 400M to 2.6G, which against 30G of RAM is a few pixels. z gives
+// the series' own peak back.
+func TestZoomFallsBackToPeakScaling(t *testing.T) {
+	old := hostMemBytes
+	hostMemBytes = func() float64 { return 32 << 30 }
+	t.Cleanup(func() { hostMemBytes = old })
+
+	// A leak: 400M climbing to 2.6G.
+	hist := make([]proc.Sample, 60)
+	for i := range hist {
+		hist[i] = proc.Sample{RSS: uint64(400<<20) + uint64(i)*uint64(37<<20)}
+	}
+	sel := proc.Snapshot{Name: "api", RSS: hist[len(hist)-1].RSS}
+
+	full := metricsContent(sel, hist, 80, 20, "braille", false)
+	zoomed := metricsContent(sel, hist, 80, 20, "braille", true)
+	if full == zoomed {
+		t.Fatal("z changed nothing: the charts are still drawn at the same scale")
+	}
+	// Against the whole box the climb hugs the baseline; zoomed, the peak
+	// has to reach the MEM chart's top row.
+	memTop := func(out string) string {
+		lines := strings.Split(out, "\n")
+		for i, l := range lines {
+			if strings.HasPrefix(l, "MEM") && i+1 < len(lines) {
+				return lines[i+1]
+			}
+		}
+		t.Fatalf("no MEM chart in:\n%s", out)
+		return ""
+	}
+	if containsBraille(memTop(full)) {
+		t.Errorf("host-scaled: a 2.6G process should leave a 32G chart's top row empty, got %q", memTop(full))
+	}
+	if !containsBraille(memTop(zoomed)) {
+		t.Errorf("zoomed: the peak should reach the top row, got %q", memTop(zoomed))
 	}
 }

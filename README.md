@@ -43,6 +43,11 @@ and a live countdown while it sits in restart backoff. CPU and memory are
 coloured by magnitude, log lines by level (ERROR/FATAL red, WARN yellow), and
 all of it drops back to plain text under `NO_COLOR` or off a TTY.
 
+The Metrics charts are drawn against the **whole machine** — every core and
+all of RAM — so a chart's height means "share of this box" and two processes
+can be compared at a glance. `z` swaps to the selected process's own peak,
+which is what you want to watch a JVM's heap creep rather than its share.
+
 ## Try it
 
 ```bash

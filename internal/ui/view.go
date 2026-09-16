@@ -542,7 +542,11 @@ func (m model) footer() string {
 	case m.mainView == viewInfo:
 		parts = []string{k("esc", "back"), k("i", "metrics")}
 	case m.mainView == viewMetrics:
-		parts = []string{k("esc", "back"), k("i", "logs")}
+		zoom := "zoom"
+		if m.zoom {
+			zoom = "full scale"
+		}
+		parts = []string{k("esc", "back"), k("i", "logs"), k("z", zoom)}
 	default:
 		parts = []string{k("esc", "back"), k("i", "info"), k("f", "follow"), k("/", "search"), k("n/N", "next/prev")}
 	}
