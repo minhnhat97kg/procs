@@ -69,15 +69,46 @@ func (m model) View() string {
 // paneView): Logs, Info, or Metrics. All three share the exact w×h the
 // two-column/maximize/narrow branches above compute, so layout() (which only
 // sizes the Logs viewport) does not need to know about Info or Metrics at all.
+// mainPanel frames the right-hand pane. The frame title carries the process
+// name and the first content line is a tab strip: without it the Info and
+// Metrics views are invisible — nothing on screen says they exist, and a user
+// has to read the footer to discover the key.
 func (m model) mainPanel(w, h int) string {
+	title := "—"
+	if sel, ok := m.selected(); ok {
+		title = sel.Name
+	}
+	suffix, content := "", ""
 	switch m.mainView {
 	case viewInfo:
-		return m.infoPanel(w, h)
+		content = m.infoContentFor()
 	case viewMetrics:
-		return m.metricsPanel(w, h)
+		content = m.metricsContentFor(w-2, h-3)
 	default:
-		return m.logsPanel(w, h)
+		suffix, content = m.logsTitleSuffix(), m.logsContentFor()
 	}
+	return frame(title+suffix, m.tabStrip(w-2)+"\n"+content, w, h, m.focus == panelLogs)
+}
+
+// tabStrip renders the three view names, the active one highlighted. It shrinks
+// to three-letter labels before it would overflow a narrow pane.
+func (m model) tabStrip(innerW int) string {
+	long := []string{"Logs", "Info", "Metrics"}
+	short := []string{"Log", "Inf", "Met"}
+	names := long
+	if innerW < 34 {
+		names = short
+	}
+	var b strings.Builder
+	for i, n := range names {
+		if paneView(i) == m.mainView {
+			b.WriteString(selStyle.Render("▏" + n + "▕"))
+		} else {
+			b.WriteString(dimStyle.Render(" " + n + " "))
+		}
+		b.WriteString(" ")
+	}
+	return padCells(strings.TrimRight(b.String(), " "), innerW)
 }
 
 // frame draws a bordered panel of exactly w×h with the title in the top border.
@@ -339,25 +370,26 @@ func (m model) listPanel(w, h int) string {
 	return frame(title, strings.TrimRight(b.String(), "\n"), w, h, m.focus == panelList)
 }
 
-func (m model) logsPanel(w, h int) string {
-	title := "Logs"
-	if sel, ok := m.selected(); ok {
-		title = "Logs: " + sel.Name
-	}
-	// Plain suffix first: dimStyle.Render below emits its own reset code,
-	// which would otherwise cancel frame()'s outer titleStyle for anything
-	// appended after it inside the same title string.
+// logsTitleSuffix adds the search position and follow state to the pane title.
+// Plain suffix first: dimStyle.Render emits its own reset code, which would
+// otherwise cancel frame()'s outer titleStyle for anything appended after it.
+func (m model) logsTitleSuffix() string {
+	s := ""
 	if len(m.matches) > 0 {
-		title += fmt.Sprintf(" [%d/%d]", m.matchIdx+1, len(m.matches))
+		s += fmt.Sprintf(" [%d/%d]", m.matchIdx+1, len(m.matches))
 	}
 	if !m.follow {
-		title += dimStyle.Render(" (paused)")
+		s += dimStyle.Render(" (paused)")
 	}
+	return s
+}
+
+func (m model) logsContentFor() string {
 	content := m.logs.View()
 	if m.searching {
 		content = strings.TrimRight(content, "\n") + "\n" + m.search.View()
 	}
-	return frame(title, content, w, h, m.focus == panelLogs)
+	return content
 }
 
 func (m model) footer() string {

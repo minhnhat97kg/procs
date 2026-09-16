@@ -32,7 +32,8 @@ func TestMetricsViewRendersCharts(t *testing.T) {
 	m.focus = panelLogs
 	m.refresh()
 
-	out := m.metricsPanel(80, 20)
+	m.mainView = viewMetrics
+	out := m.mainPanel(80, 20)
 	for _, want := range []string{"CPU", "RSS", "cur", "avg", "peak"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("metrics view missing %q:\n%s", want, out)
@@ -54,8 +55,9 @@ func TestMetricsViewHandlesEmptyAndFlatHistory(t *testing.T) {
 	// No history at all.
 	f.histories["api"] = nil
 	m.refresh()
-	out := m.metricsPanel(80, 20)
-	if strings.Contains(out, "NaN") || strings.Contains(out, "Inf") {
+	m.mainView = viewMetrics
+	out := m.mainPanel(80, 20)
+	if strings.Contains(out, "NaN") || strings.Contains(out, "+Inf") || strings.Contains(out, "-Inf") {
 		t.Fatalf("empty history produced NaN/Inf:\n%s", out)
 	}
 
@@ -63,8 +65,9 @@ func TestMetricsViewHandlesEmptyAndFlatHistory(t *testing.T) {
 	flat := make([]proc.Sample, 30)
 	f.histories["api"] = flat
 	m.refresh()
-	out = m.metricsPanel(80, 20)
-	if strings.Contains(out, "NaN") || strings.Contains(out, "Inf") {
+	m.mainView = viewMetrics
+	out = m.mainPanel(80, 20)
+	if strings.Contains(out, "NaN") || strings.Contains(out, "+Inf") || strings.Contains(out, "-Inf") {
 		t.Fatalf("flat history produced NaN/Inf:\n%s", out)
 	}
 }
@@ -86,7 +89,8 @@ func TestMetricsRowsFitWidth(t *testing.T) {
 	m.refresh()
 
 	for _, w := range []int{40, 60, 120} {
-		out := m.metricsPanel(w, 20)
+		m.mainView = viewMetrics
+		out := m.mainPanel(w, 20)
 		for i, line := range strings.Split(out, "\n") {
 			if lw := lipgloss.Width(line); lw > w {
 				t.Fatalf("w=%d line %d is %d cells wide: %q", w, i, lw, line)

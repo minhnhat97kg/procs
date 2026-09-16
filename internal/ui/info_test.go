@@ -71,24 +71,22 @@ func TestInfoViewShowsFields(t *testing.T) {
 func TestIKeyCyclesThreeViews(t *testing.T) {
 	m, _ := newModel("a")
 	m = press(m, special(tea.KeyEnter)) // focus the main panel
-	v := m.View()
-	if !strings.Contains(v, "Logs:") {
-		t.Fatalf("expected Logs title initially:\n%s", v)
-	}
-	m = press(m, key('i'))
-	v = m.View()
-	if !strings.Contains(v, "Info:") {
-		t.Fatalf("expected Info title after switching:\n%s", v)
-	}
-	m = press(m, key('i'))
-	v = m.View()
-	if !strings.Contains(v, "Metrics:") {
-		t.Fatalf("expected Metrics title after switching again:\n%s", v)
-	}
-	m = press(m, key('i'))
-	v = m.View()
-	if !strings.Contains(v, "Logs:") {
-		t.Fatalf("expected Logs title after cycling back:\n%s", v)
+
+	// All three names are always on the tab strip, so asserting the word is
+	// present proves nothing — the active tab is the one in ▏ ▕ brackets.
+	active := func(v, name string) bool { return strings.Contains(stripANSI(v), "▏"+name+"▕") }
+
+	for _, want := range []string{"Logs", "Info", "Metrics", "Logs"} {
+		v := m.View()
+		if !active(v, want) {
+			t.Fatalf("expected %s to be the active tab:\n%s", want, v)
+		}
+		for _, other := range []string{"Logs", "Info", "Metrics"} {
+			if other != want && active(v, other) {
+				t.Fatalf("%s is active at the same time as %s:\n%s", other, want, v)
+			}
+		}
+		m = press(m, key('i'))
 	}
 }
 
@@ -103,11 +101,24 @@ func TestInfoRowsFitWidth(t *testing.T) {
 	m.procs[0] = long
 	m.mainView = viewInfo
 	for _, w := range []int{30, 60, 120} {
-		out := m.infoPanel(w, 20)
+		m.mainView = viewInfo
+		out := m.mainPanel(w, 20)
 		for i, line := range strings.Split(out, "\n") {
 			if lw := lipgloss.Width(line); lw > w {
 				t.Fatalf("w=%d line %d is %d cells wide: %q", w, i, lw, line)
 			}
+		}
+	}
+}
+
+func TestNumberKeysJumpToTab(t *testing.T) {
+	m, _ := newModel("a")
+	m = press(m, special(tea.KeyEnter))
+	active := func(v, name string) bool { return strings.Contains(stripANSI(v), "▏"+name+"▕") }
+	for key, want := range map[rune]string{'3': "Metrics", '1': "Logs", '2': "Info"} {
+		m = press(m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{key}})
+		if v := m.View(); !active(v, want) {
+			t.Fatalf("key %q should select %s:\n%s", key, want, v)
 		}
 	}
 }

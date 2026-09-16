@@ -14,14 +14,13 @@ import (
 // the selected process plus its live CPU/memory. Row truncation to the pane
 // width, and the "no rows fit" degenerate case, are both handled generically
 // by frame() — infoContent only needs to produce plain "\n"-joined rows.
-func (m model) infoPanel(w, h int) string {
-	title := "Info"
-	var content string
+// infoContentFor returns the Info view's rows; mainPanel frames them and owns
+// the title and tab strip.
+func (m model) infoContentFor() string {
 	if sel, ok := m.selected(); ok {
-		title = "Info: " + sel.Name
-		content = infoContent(sel)
+		return infoContent(sel)
 	}
-	return frame(title, content, w, h, m.focus == panelLogs)
+	return ""
 }
 
 // infoRowWidth is the label column's fixed width (see the row examples in

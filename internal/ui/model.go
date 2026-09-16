@@ -281,7 +281,11 @@ func (m *model) jumpToMatch() {
 // narrow single-panel / two-column) exactly, or the viewport is measured for
 // a pane it never appears in.
 func (m *model) layout() {
-	logH := m.h - 3 // borders + footer, same regardless of branch (see View)
+	// borders + footer + the main pane's tab strip, which mainPanel emits as
+	// the first content line — without counting it the viewport is one line
+	// too tall and frame()'s truncation drops the last row, which is the
+	// search box exactly when it is open.
+	logH := m.h - 4
 	var logW int
 	switch {
 	case m.maximize, m.w < minTwoColWidth:
@@ -409,6 +413,14 @@ func (m model) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if sel, ok := m.selected(); ok {
 			return m, m.dispatchAction(k.String(), sel.Name)
 		}
+	case "1", "2", "3":
+		// Jump straight to a tab; the strip shows all three, so a direct key
+		// beats cycling past the one you do not want.
+		if m.focus == panelLogs {
+			m.mainView = paneView(k.String()[0] - '1')
+			m.dirty = true
+		}
+
 	case "i":
 		// Only meaningful for the main panel; the list has no Info/Metrics
 		// view of its own. Tab already means "toggle focus" everywhere (see

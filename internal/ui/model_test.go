@@ -475,7 +475,7 @@ func TestViewDoesNotPanic(t *testing.T) {
 func TestViewRendersPanelsAndFooter(t *testing.T) {
 	m, _ := newModel("api", "web", "worker")
 	v := m.View()
-	for _, want := range []string{"api", "web", "worker", "Status", "Processes", "Logs: api", "help", "quit"} {
+	for _, want := range []string{"api", "web", "worker", "Status", "Processes", "Logs", "help", "quit"} {
 		if !strings.Contains(v, want) {
 			t.Fatalf("View() missing %q\n---\n%s", want, v)
 		}

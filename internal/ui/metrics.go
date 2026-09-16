@@ -24,26 +24,27 @@ const metricsShortPane = 6
 // backend call for History happens in refresh (model.go), only while this
 // view is visible — Backend.History is one more call per refresh, not one
 // worth paying every tick for a view nobody may be looking at.
-func (m model) metricsPanel(w, h int) string {
-	title := "Metrics"
-	var content string
-	if sel, ok := m.selected(); ok {
-		title = "Metrics: " + sel.Name
-		innerW, innerH := max(1, w-2), max(1, h-2)
-		content = metricsContent(sel, m.history, innerW, innerH)
-		if sel.State != proc.Running && sel.State != proc.Starting {
-			// A stopped/failed process still shows its history, dimmed —
-			// each line individually, so the dim style's own reset code
-			// can't bleed into (or get cut off by) the next line the way a
-			// single Render() over the whole multi-line block risks.
-			lines := strings.Split(content, "\n")
-			for i, l := range lines {
-				lines[i] = dimStyle.Render(l)
-			}
-			content = strings.Join(lines, "\n")
-		}
+// metricsContentFor returns the Metrics view's body; mainPanel frames it and
+// owns the title and tab strip. innerW/innerH are the space left after the
+// frame border and the tab strip line.
+func (m model) metricsContentFor(innerW, innerH int) string {
+	sel, ok := m.selected()
+	if !ok {
+		return ""
 	}
-	return frame(title, content, w, h, m.focus == panelLogs)
+	content := metricsContent(sel, m.history, max(1, innerW), max(1, innerH))
+	if sel.State != proc.Running && sel.State != proc.Starting {
+		// A stopped/failed process still shows its history, dimmed — each
+		// line individually, so the dim style's own reset code can't bleed
+		// into (or get cut off by) the next line the way a single Render()
+		// over the whole multi-line block risks.
+		lines := strings.Split(content, "\n")
+		for i, l := range lines {
+			lines[i] = dimStyle.Render(l)
+		}
+		content = strings.Join(lines, "\n")
+	}
+	return content
 }
 
 // metricsContent builds the Metrics view's body: two header lines plus
