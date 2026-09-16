@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strings"
@@ -13,14 +14,27 @@ import (
 	"time"
 
 	"github.com/nhathuynh/procs/internal/config"
+	"github.com/nhathuynh/procs/internal/daemon"
 	"github.com/nhathuynh/procs/internal/proc"
 	"github.com/nhathuynh/procs/internal/ui"
 )
 
 const usage = `usage:
-  procs [up] [-f procs.yaml] [--env-file path] [--no-tui] [--chart braille|blocks]
-                                                              start everything (TUI by default)
-  procs ls  [-f procs.yaml] [--env-file path]                list configured processes
+  procs [up] [NAME...] [-d] [--only] [--no-tui] [--chart braille|blocks]
+                                start everything (or just NAME... and what they
+                                need); -d runs it in the background instead
+  procs attach [--no-tui]       open the TUI on the daemon for this config
+  procs start   NAME... [--only]
+  procs stop    NAME... [--only]
+  procs restart NAME... [--only]
+                                act on a running daemon; --only skips the
+                                dependency/dependent cascade
+  procs down                    stop everything and shut the daemon down
+  procs ls                      list configured processes
+
+Every command takes [-f procs.yaml] [--env-file path].
+The daemon listens on a unix socket under $XDG_RUNTIME_DIR/procs (or
+/tmp/procs-$UID), named after the config file, so one daemon per project.
 
 --env-file defaults to "<config dir>/.env"; --env-file "" disables it.
 --chart selects the Metrics view's chart renderer (braille or blocks);
@@ -40,10 +54,24 @@ func run(args []string) int {
 	file := fs.String("f", "", "path to procs.yaml (default: search upward)")
 	envFile := fs.String("env-file", "", `path to .env (default: "<config dir>/.env"; "" disables it)`)
 	noTUI := fs.Bool("no-tui", false, "print merged logs to stdout instead of the TUI")
+	detach := fs.Bool("d", false, "run the stack in the background and return")
+	detachLong := fs.Bool("detach", false, "same as -d")
+	only := fs.Bool("only", false, "act on exactly the named processes; no dependency/dependent cascade")
+	serve := fs.Bool("daemon-serve", false, "internal: this process is the daemon (see procs up -d)")
 	chart := fs.String("chart", "", "chart renderer for the Metrics view: braille or blocks (default: from config file, else braille)")
 	fs.Usage = func() { fmt.Fprint(os.Stderr, usage) }
-	if err := fs.Parse(args); err != nil {
-		return 2
+	// Parse flags and process names in any order: `procs up api -d` is what
+	// people type, and flag.Parse stops at the first non-flag argument.
+	var names []string
+	for rest := args; ; {
+		if err := fs.Parse(rest); err != nil {
+			return 2
+		}
+		rest = fs.Args()
+		if len(rest) == 0 {
+			break
+		}
+		names, rest = append(names, rest[0]), rest[1:]
 	}
 	envFileSet := false
 	fs.Visit(func(f *flag.Flag) {
@@ -56,15 +84,54 @@ func run(args []string) int {
 		return 2
 	}
 
+	path, err := resolveConfig(*file)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	env := envOpts{file: path, envFile: *envFile, envFileSet: envFileSet}
+
 	switch sub {
 	case "ls":
-		return cmdLs(*file, *envFile, envFileSet)
+		return cmdLs(env)
 	case "up":
-		return cmdUp(*file, *envFile, envFileSet, *noTUI, resolveChart(*chart))
+		if *serve {
+			return cmdServe(env, names)
+		}
+		return cmdUp(env, names, *noTUI, *detach || *detachLong, *only, resolveChart(*chart))
+	case "attach":
+		return cmdAttach(env, *noTUI, resolveChart(*chart))
+	case "start", "stop", "restart":
+		return cmdVerb(sub, env, names, *only)
+	case "down":
+		return cmdDown(env)
 	default:
 		fmt.Fprint(os.Stderr, usage)
 		return 2
 	}
+}
+
+// envOpts is the config-file triple every subcommand needs: where the config
+// is (already absolute — the daemon is named after it, and it is re-exec'd
+// with a cwd it did not choose) and how to find its .env.
+type envOpts struct {
+	file       string
+	envFile    string
+	envFileSet bool
+}
+
+// resolveConfig returns the absolute path of the config file: -f if given,
+// otherwise the upward search from the cwd.
+func resolveConfig(file string) (string, error) {
+	if file == "" {
+		cwd, _ := os.Getwd()
+		found, err := config.Find(cwd)
+		if err != nil {
+			return "", err
+		}
+		file = found
+	}
+	return filepath.Abs(file)
 }
 
 // resolveChart applies --chart's override over the config file's setting:
@@ -86,37 +153,20 @@ func resolveEnvFile(configPath, envFileFlag string, envFileSet bool) string {
 	return filepath.Join(filepath.Dir(configPath), ".env")
 }
 
-func loadBackend(file, envFileFlag string, envFileSet bool) (proc.Backend, string, error) {
-	if file == "" {
-		cwd, _ := os.Getwd()
-		found, err := config.Find(cwd)
-		if err != nil {
-			return nil, "", err
-		}
-		file = found
-	}
-	cfgs, err := config.LoadWithEnvFile(file, resolveEnvFile(file, envFileFlag, envFileSet))
+func loadManager(e envOpts) (*proc.Manager, error) {
+	cfgs, err := config.LoadWithEnvFile(e.file, resolveEnvFile(e.file, e.envFile, e.envFileSet))
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
 	m, err := proc.New(cfgs)
 	if err != nil {
-		return nil, "", fmt.Errorf("%s: %w", file, err)
+		return nil, fmt.Errorf("%s: %w", e.file, err)
 	}
-	return m, file, nil
+	return m, nil
 }
 
-func cmdLs(file, envFileFlag string, envFileSet bool) int {
-	if file == "" {
-		cwd, _ := os.Getwd()
-		f, err := config.Find(cwd)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			return 2
-		}
-		file = f
-	}
-	cfgs, err := config.LoadWithEnvFile(file, resolveEnvFile(file, envFileFlag, envFileSet))
+func cmdLs(e envOpts) int {
+	cfgs, err := config.LoadWithEnvFile(e.file, resolveEnvFile(e.file, e.envFile, e.envFileSet))
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
@@ -167,11 +217,36 @@ func armForceExit(ctx context.Context) {
 	}()
 }
 
-func cmdUp(file, envFileFlag string, envFileSet, noTUI bool, chart string) int {
-	be, path, err := loadBackend(file, envFileFlag, envFileSet)
+// cmdUp is the front door. With a daemon already running for this config it
+// speaks to it; otherwise it is exactly the in-process stack procs has
+// always been (Manager + TUI, everything dies with it), optionally limited
+// to NAME... and what they depend on.
+func cmdUp(e envOpts, names []string, noTUI, detach, only bool, chart string) int {
+	sock, err := daemon.SocketPath(e.file)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
+	}
+	if c, derr := daemon.Dial(sock); derr == nil {
+		defer c.Close()
+		if detach || len(names) == 0 {
+			fmt.Fprintf(os.Stderr, "procs: a daemon is already running for %s (%s)\nrun `procs attach` to open its TUI, or `procs down` to stop it\n", e.file, sock)
+			return 1
+		}
+		return startNames(c, e.file, names, only)
+	}
+	if detach {
+		return startDaemon(e, names, sock)
+	}
+
+	m, err := loadManager(e)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	if code := checkNames(m, e.file, names); code != 0 {
+		m.Close()
+		return code
 	}
 	ctx, cancel := signalContext()
 	defer cancel()
@@ -183,29 +258,291 @@ func cmdUp(file, envFileFlag string, envFileSet, noTUI bool, chart string) int {
 	defer func() {
 		stopCtx, c := context.WithTimeout(context.Background(), 30*time.Second)
 		defer c()
-		_ = be.StopAll(stopCtx)
-		be.Close()
+		_ = m.StopAll(stopCtx)
+		m.Close()
 	}()
 
 	if noTUI {
-		// Subscribe before StartAll: processes that start immediately can
-		// finish "starting" before a subscribe placed after StartAll would
-		// ever see it, and headless has no periodic state poll (unlike the
-		// TUI) to fall back on — stdout is the only feedback, so a missed
-		// event there is gone for good.
-		ch, unsub := be.Subscribe()
+		// Subscribe before starting anything: processes that start
+		// immediately can finish "starting" before a subscribe placed after
+		// would ever see it, and headless has no periodic state poll (unlike
+		// the TUI) to fall back on — stdout is the only feedback, so a
+		// missed event there is gone for good.
+		ch, unsub := m.Subscribe()
 		defer unsub()
-		if err := be.StartAll(ctx); err != nil {
+		if err := startSelection(m, ctx, names, only); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return 1
 		}
-		return exitCode(runHeadless(ctx, be, ch))
+		return exitCode(runHeadless(ctx, m, ch))
 	}
-	if err := be.StartAll(ctx); err != nil {
+	if err := startSelection(m, ctx, names, only); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	return exitCode(runTUI(ctx, be, path, chart)) // Task 10
+	return exitCode(runTUI(ctx, m, e.file, chart))
+}
+
+// cmdServe is the daemon itself: `procs up --daemon-serve`, which is what
+// `procs up -d` re-execs. Same Manager, same shutdown, no UI — the TUI
+// arrives later over the socket.
+func cmdServe(e envOpts, names []string) int {
+	m, err := loadManager(e)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	sock, err := daemon.SocketPath(e.file)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	ln, err := daemon.Listen(sock)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "procs: %v\n", err)
+		m.Close()
+		return 1
+	}
+	ctx, cancel := signalContext()
+	defer cancel()
+	defer func() {
+		stopCtx, c := context.WithTimeout(context.Background(), 30*time.Second)
+		defer c()
+		_ = m.StopAll(stopCtx)
+		m.Close()
+	}()
+	if err := startSelection(m, ctx, names, false); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	daemon.Serve(ctx, ln, m)
+	return 0
+}
+
+// daemonStartTimeout bounds the wait for the re-exec'd daemon's socket to
+// accept a connection. Returning before that would make every scripted
+// `procs up -d && procs start x` racy.
+const daemonStartTimeout = 10 * time.Second
+
+// startDaemon re-execs this binary with --daemon-serve in its own session
+// (so the terminal that launched it can close, and its process group is not
+// the launching shell's), then waits for the socket to actually accept.
+func startDaemon(e envOpts, names []string, sock string) int {
+	// Validate the config here, in the foreground: the daemon's stderr goes
+	// to /dev/null, so a config error there would only show up as a timeout.
+	m, err := loadManager(e)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	code := checkNames(m, e.file, names)
+	m.Close()
+	if code != 0 {
+		return code
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	argv := []string{"up", "--daemon-serve", "-f", e.file}
+	if e.envFileSet {
+		argv = append(argv, "--env-file", e.envFile)
+	}
+	argv = append(argv, names...)
+	cmd := exec.Command(exe, argv...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	null, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	defer null.Close()
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = null, null, null
+	if err := cmd.Start(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	_ = cmd.Process.Release() // we are about to exit; init adopts it
+
+	deadline := time.Now().Add(daemonStartTimeout)
+	for time.Now().Before(deadline) {
+		if c, err := daemon.Dial(sock); err == nil {
+			c.Close()
+			fmt.Printf("procs: daemon running for %s\n  socket: %s\n  attach: procs attach\n", e.file, sock)
+			return 0
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	fmt.Fprintf(os.Stderr, "procs: daemon did not start within %s (no socket at %s)\n", daemonStartTimeout, sock)
+	return 1
+}
+
+// cmdAttach points the normal TUI (or headless printer) at a running daemon.
+// The daemon keeps running when this exits — detaching is not shutting down.
+func cmdAttach(e envOpts, noTUI bool, chart string) int {
+	c, code := dialDaemon(e)
+	if c == nil {
+		return code
+	}
+	defer c.Close()
+	ctx, cancel := signalContext()
+	defer cancel()
+	// A daemon that dies under us must end the UI, not leave it staring at a
+	// dead socket. No polling: Done() is closed by the client's read loop.
+	go func() {
+		select {
+		case <-c.Done():
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+
+	var err error
+	if noTUI {
+		ch, unsub := c.Subscribe()
+		defer unsub()
+		err = runHeadless(ctx, c, ch)
+	} else {
+		err = runTUI(ctx, c, e.file, chart)
+	}
+	select {
+	case <-c.Done():
+		fmt.Fprintf(os.Stderr, "procs: daemon for %s is gone\n", e.file)
+		return 1
+	default:
+	}
+	return exitCode(err)
+}
+
+// cmdVerb is start/stop/restart against a running daemon.
+func cmdVerb(verb string, e envOpts, names []string, only bool) int {
+	if len(names) == 0 {
+		fmt.Fprintf(os.Stderr, "procs: %s needs at least one process name\n", verb)
+		return 2
+	}
+	c, code := dialDaemon(e)
+	if c == nil {
+		return code
+	}
+	defer c.Close()
+	if code := checkNames(c, e.file, names); code != 0 {
+		return code
+	}
+	for _, n := range names {
+		var err error
+		switch {
+		case verb == "start" && only:
+			err = c.StartOnly(n)
+		case verb == "start":
+			err = c.Start(n)
+		case verb == "stop" && only:
+			err = c.StopOnly(n)
+		case verb == "stop":
+			err = c.Stop(n)
+		case verb == "restart" && only:
+			err = c.RestartOnly(n)
+		default:
+			err = c.Restart(n)
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "procs: %s %s: %v\n", verb, n, err)
+			return 1
+		}
+	}
+	return 0
+}
+
+func cmdDown(e envOpts) int {
+	c, code := dialDaemon(e)
+	if c == nil {
+		return code
+	}
+	defer c.Close()
+	if err := c.Down(); err != nil {
+		fmt.Fprintf(os.Stderr, "procs: down: %v\n", err)
+		return 1
+	}
+	fmt.Printf("procs: daemon for %s stopped\n", e.file)
+	return 0
+}
+
+// dialDaemon connects or explains, naming the config file it is the daemon
+// for — "connection refused" on its own tells the user nothing.
+func dialDaemon(e envOpts) (*daemon.Client, int) {
+	sock, err := daemon.SocketPath(e.file)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return nil, 2
+	}
+	c, err := daemon.Dial(sock)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "procs: no daemon running for %s (no socket at %s)\nstart one with `procs up -d`\n", e.file, sock)
+		return nil, 1
+	}
+	return c, 0
+}
+
+// startSelection starts everything, or just the named processes — which
+// still brings up what they depend on, since that is Manager.Start's job
+// (--only is the opt-out). The CLI never walks the dependency graph itself.
+func startSelection(m *proc.Manager, ctx context.Context, names []string, only bool) error {
+	if len(names) == 0 {
+		return m.StartAll(ctx)
+	}
+	for _, n := range names {
+		var err error
+		if only {
+			err = m.StartOnly(n)
+		} else {
+			err = m.Start(n)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// startNames is startSelection's over-the-wire twin, for a `procs up NAME...`
+// that found a running daemon.
+func startNames(c *daemon.Client, file string, names []string, only bool) int {
+	if code := checkNames(c, file, names); code != 0 {
+		return code
+	}
+	for _, n := range names {
+		var err error
+		if only {
+			err = c.StartOnly(n)
+		} else {
+			err = c.Start(n)
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "procs: start %s: %v\n", n, err)
+			return 1
+		}
+	}
+	return 0
+}
+
+// checkNames rejects a name that is not in the config before anything is
+// started, so the message names the config file rather than surfacing the
+// backend's bare "unknown process". Exit 2: that is a usage error.
+func checkNames(be interface{ List() []proc.Snapshot }, file string, names []string) int {
+	if len(names) == 0 {
+		return 0
+	}
+	known := map[string]bool{}
+	for _, s := range be.List() {
+		known[s.Name] = true
+	}
+	for _, n := range names {
+		if !known[n] {
+			fmt.Fprintf(os.Stderr, "procs: no such process %q in %s\n", n, file)
+			return 2
+		}
+	}
+	return 0
 }
 
 func exitCode(err error) int {
