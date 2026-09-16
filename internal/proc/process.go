@@ -197,6 +197,31 @@ func (p *Process) startIfNotStopped() bool {
 func (p *Process) run(done chan struct{}) {
 	defer close(done)
 
+	// The log file (if configured) is opened once per run and appended to,
+	// never truncated: a restart must not overwrite the crash you started
+	// this run to read. It is owned by this run exactly like the pty reader
+	// below — opened here, closed by the deferred close before run()
+	// returns, so a shutdown never leaves a half-written last line.
+	//
+	// A file that cannot be opened is reported once, here, into the
+	// process's own log stream (so it shows up in the TUI) and then dropped:
+	// the process itself runs regardless, with the in-memory ring only.
+	// There is no per-line retry.
+	var sink *logSink
+	if p.cfg.LogFile != "" {
+		s, err := openLogSink(p.cfg.LogFile)
+		if err != nil {
+			p.logf("procs: cannot write %s: %v (keeping in-memory logs only)", p.cfg.LogFile, err)
+		} else {
+			sink = s
+			defer func() {
+				if n := sink.close(); n > 0 {
+					p.logf("procs: dropped %d log lines writing %s", n, p.cfg.LogFile)
+				}
+			}()
+		}
+	}
+
 	cmd := exec.Command(shell(), "-c", p.cfg.Cmd)
 	cmd.Dir = p.cfg.Cwd
 	// Precedence low to high (later entries win when a child looks up a
@@ -255,6 +280,9 @@ func (p *Process) run(done chan struct{}) {
 		sc.Buffer(make([]byte, 64*1024), 1024*1024)
 		for sc.Scan() {
 			line := sc.Text()
+			if sink != nil {
+				sink.push(line) // never blocks; see logSink
+			}
 			p.logs.Push(line)
 			p.emit(Event{Kind: LogLine, Name: p.cfg.Name, Line: line})
 		}
