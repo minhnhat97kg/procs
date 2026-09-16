@@ -287,10 +287,13 @@ func (m *Manager) skipStart(n string, set map[string]bool) bool {
 		return false
 	}
 	p.mu.Lock()
-	state, exit, gen := p.state, p.exit, p.runningGen
+	state, exit, stopped := p.state, p.exit, p.userStopped
 	p.mu.Unlock()
-	if gen == 0 {
-		return false // never run: cannot possibly satisfy a completion condition yet
+	if !(state == Stopped || state == Failed) {
+		return false // never run, or still live: cannot satisfy a completion condition yet
+	}
+	if !terminalIsFinal(p.cfg.Restart, stopped, state) {
+		return false // a restart is already coming (restart:always/on-failure); this terminal state isn't the final word
 	}
 	for _, c := range conds {
 		switch c {
@@ -303,6 +306,13 @@ func (m *Manager) skipStart(n string, set map[string]bool) bool {
 				return false
 			}
 		default: // DepRunning
+			// Known simplification: if n has two requesters in set, one
+			// wanting DepRunning and another a completion condition n
+			// already satisfies, this still starts n to serve the
+			// DepRunning requester — even though the completion requester
+			// would have preferred it left alone. Not special-cased: no
+			// real config sensibly depends on the same one-shot both ways,
+			// and DepRunning must always win when it's in the mix at all.
 			return false
 		}
 	}

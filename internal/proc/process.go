@@ -372,6 +372,22 @@ func (p *Process) Stop() error {
 	return nil
 }
 
+// terminalIsFinal reports whether a Stopped/Failed state is the end of the
+// road for a dependency in this state — no further run is coming — given its
+// restart policy and the user-stop latch. It mirrors exactly the conditions
+// Process.scheduleRestart itself uses to decide whether to arm a restart
+// timer, so a waiter's idea of "final" can never disagree with what actually
+// happens next: userStopped or RestartNo is always final; RestartOnFailure
+// is final only at Stopped (which, given userStopped is false here, only
+// happens at exit 0 — see run()); RestartAlways never is (another run is
+// always coming) until userStopped catches up with it.
+func terminalIsFinal(policy RestartPolicy, userStopped bool, state State) bool {
+	if userStopped || policy == RestartNo {
+		return true
+	}
+	return policy == RestartOnFailure && state == Stopped
+}
+
 // waitFor waits until p satisfies cond, or gives up, returning whether it was
 // satisfied and — only when it was not satisfied *and* the reason is worth
 // surfacing to a human — a message describing why. A one-shot Ready() latch
@@ -389,44 +405,57 @@ func (p *Process) Stop() error {
 // reach Running. runningGen turns this from a level check into an edge
 // check: it is bumped under p.mu inside setState every time the new state is
 // Running, so comparing against the generation read at entry catches the
-// edge even when the level itself was never observed.
+// edge even when the level itself was never observed. This edge check is
+// DepRunning-only: the two completion conditions below deliberately do NOT
+// use runningGen as a "has run" signal, because a spawn failure (bad cwd, a
+// missing shell, …) goes straight to Failed without ever reaching Running —
+// runningGen would then stay 0 forever, and a dependent waiting on
+// completed/completed_successfully would park with no way to ever notice
+// that its dependency is not coming back. Terminal state (Stopped/Failed) is
+// the fact that actually answers "did it finish", regardless of whether it
+// ever ran successfully enough to reach Running first.
 //
-// The same counter doubles as "has run at least once" for the two completion
-// conditions: gen > 0 means setState(Running) has fired for this process at
-// least one time, which is the cheapest available fact that distinguishes "a
-// process that finished" from "a process that never started" — both of
-// which are otherwise State Pending-adjacent. A process whose very first run
-// fails to spawn (never reaches Running) is the one edge case this misses:
-// it will never satisfy DepCompleted/DepCompletedSuccessfully either, which
-// is an acceptable reading of "has run" for a one-shot task.
+// A terminal state is not necessarily the final word, though: a dependency
+// with restart:on-failure/always due for another run (terminalIsFinal false)
+// may yet reach Stopped/exit-0 on its next attempt, so this keeps polling
+// through a Failed/Stopped state that is about to be superseded rather than
+// resolving prematurely — otherwise a flapping restart:always build would
+// either satisfy `completed` on its very first crash or perma-fail a
+// `completed_successfully` dependent on the same crash, neither of which is
+// what "wait for it to finish" means when it hasn't actually finished.
 //
-// There is no deadline for DepRunning or an as-yet-unfinished completion
-// condition: a dependency that is never started, or never finishes, leaves
-// the caller's waiter goroutine parked here forever (see Manager.Start's
-// comment on why that leak is bounded by Manager.Close). A
-// DepCompletedSuccessfully dependency that ends up Failed is different: that
-// is permanently unsatisfiable, so this returns immediately rather than
-// polling for something that can never become true.
+// There is no deadline for DepRunning, an as-yet-unfinished completion
+// condition, or a terminal state that will be superseded by a scheduled
+// restart: a dependency that is never started, never finishes, or keeps
+// restarting forever leaves the caller's waiter goroutine parked here
+// forever (see Manager.Start's comment on why that leak is bounded by
+// Manager.Close). A DepCompletedSuccessfully dependency whose *final*
+// terminal state (per terminalIsFinal) is Failed, or Stopped with a nonzero
+// exit, is different: that is permanently unsatisfiable, so this returns
+// immediately rather than polling for something that can never become true.
 func (p *Process) waitFor(cond Condition, closed <-chan struct{}) (ok bool, unmet string) {
 	p.mu.Lock()
 	startGen := p.runningGen
 	p.mu.Unlock()
 	for {
 		p.mu.Lock()
-		state, stopped, gen, exit, name := p.state, p.userStopped, p.runningGen, p.exit, p.cfg.Name
+		state, stopped, gen, exit, name, policy := p.state, p.userStopped, p.runningGen, p.exit, p.cfg.Name, p.cfg.Restart
 		p.mu.Unlock()
+
+		terminal := state == Stopped || state == Failed
+		final := terminal && terminalIsFinal(policy, stopped, state)
 
 		switch cond {
 		case DepCompleted:
-			if gen > 0 && (state == Stopped || state == Failed) {
+			if final {
 				return true, ""
 			}
 		case DepCompletedSuccessfully:
-			if gen > 0 && state == Stopped && exit == 0 {
+			if state == Stopped && exit == 0 {
 				return true, ""
 			}
-			if gen > 0 && state == Failed {
-				return false, fmt.Sprintf("%s: exited %d, want completed_successfully", name, exit)
+			if final {
+				return false, fmt.Sprintf("%s: %s (exit %d), depends_on requires completed_successfully", name, state, exit)
 			}
 		default: // DepRunning
 			if state == Running || gen > startGen {
@@ -434,6 +463,12 @@ func (p *Process) waitFor(cond Condition, closed <-chan struct{}) (ok bool, unme
 			}
 		}
 		if stopped {
+			// Only reachable here for a completion condition when state is
+			// not yet terminal (Pending/Starting/Stopping): terminalIsFinal
+			// is unconditionally true whenever userStopped is true, so a
+			// terminal state with stopped==true was already resolved by the
+			// switch above (either as satisfied or as the logged give-up).
+			// This is the same silent give-up DepRunning always had.
 			return false, ""
 		}
 		select {

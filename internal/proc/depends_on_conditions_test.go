@@ -2,6 +2,8 @@ package proc
 
 import (
 	"context"
+	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -184,6 +186,116 @@ func TestSatisfiedOneShotIsNotRerun(t *testing.T) {
 	if after.State != Stopped {
 		t.Fatalf("build.State = %s, want still Stopped", after.State)
 	}
+}
+
+// TestDependsOnSpawnFailureDoesNotStrandDependent: a dependency whose spawn
+// itself fails (bad cwd) never reaches Running, so runningGen stays 0 for
+// it — the exact gap that used to strand a completed_successfully dependent
+// silently forever. It must instead give up and say why, in app's own log.
+func TestDependsOnSpawnFailureDoesNotStrandDependent(t *testing.T) {
+	skipOnWindows(t)
+	m, err := New([]Config{
+		{Name: "build", Cmd: "true", Cwd: "/definitely/not/a/real/dir"},
+		{Name: "app", Cmd: "sleep 100", DependsOn: []Dependency{{Name: "build", Condition: DepCompletedSuccessfully}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = m.StopAll(ctx)
+	}()
+
+	if err := m.Start("app"); err != nil {
+		t.Fatal(err)
+	}
+	waitManagerState(t, m, "build", Failed, 3*time.Second)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if snapshotOf(t, m, "app").State == Running {
+			t.Fatal("app reached Running despite build's spawn failing")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	found := false
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !found {
+		for _, line := range m.Logs("app") {
+			if strings.Contains(line, "build") && strings.Contains(line, "completed_successfully") {
+				found = true
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !found {
+		t.Fatalf("app's log does not name build/completed_successfully: %v", m.Logs("app"))
+	}
+}
+
+// TestDependsOnCompletedAcceptsSpawnFailure: same setup, but condition
+// "completed" — a spawn failure still terminated the dependency (Failed),
+// which is all "completed" ever asked about.
+func TestDependsOnCompletedAcceptsSpawnFailure(t *testing.T) {
+	skipOnWindows(t)
+	m, err := New([]Config{
+		{Name: "build", Cmd: "true", Cwd: "/definitely/not/a/real/dir"},
+		{Name: "app", Cmd: "sleep 100", DependsOn: []Dependency{{Name: "build", Condition: DepCompleted}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = m.StopAll(ctx)
+	}()
+
+	if err := m.Start("app"); err != nil {
+		t.Fatal(err)
+	}
+	waitManagerState(t, m, "build", Failed, 3*time.Second)
+	waitManagerState(t, m, "app", Running, 2*time.Second)
+}
+
+// TestDependsOnWaitsAcrossRestart: build is restart:on-failure and fails
+// twice before succeeding (a counter file drives the exit codes). A
+// completed_successfully dependent must not give up on build's first (or
+// second) Failed run — only a *final* terminal state (one restart:on-failure
+// will not retry) may resolve the wait, one way or the other.
+func TestDependsOnWaitsAcrossRestart(t *testing.T) {
+	skipOnWindows(t)
+	old := restartBase
+	// Deliberately larger than waitFor's 20ms poll interval: a failing run
+	// must sit in Failed for long enough that at least one poll is
+	// guaranteed to observe it (rather than skipping straight past it to
+	// the next run), or this test would only catch the old "gen>0 && Failed
+	// -> give up immediately" bug by luck instead of reliably.
+	restartBase = 150 * time.Millisecond
+	t.Cleanup(func() { restartBase = old })
+
+	counter := filepath.Join(t.TempDir(), "count")
+	cmd := fmt.Sprintf(`n=$(cat %s 2>/dev/null || echo 0); n=$((n+1)); echo $n > %s; [ "$n" -ge 3 ] && exit 0; exit 1`, counter, counter)
+
+	m, err := New([]Config{
+		{Name: "build", Cmd: cmd, Restart: RestartOnFailure},
+		{Name: "app", Cmd: "sleep 100", DependsOn: []Dependency{{Name: "build", Condition: DepCompletedSuccessfully}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = m.StopAll(ctx)
+	}()
+
+	if err := m.Start("app"); err != nil {
+		t.Fatal(err)
+	}
+	waitManagerState(t, m, "app", Running, 5*time.Second)
 }
 
 func snapshotOf(t *testing.T, m *Manager, name string) Snapshot {
