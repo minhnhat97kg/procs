@@ -39,6 +39,7 @@ on-failure, always`. A bad config exits 2 without opening the TUI.
 | `restart` | `no` | `no`, `on-failure`, or `always`. |
 | `stop_grace` | `10s` | How long SIGTERM gets before SIGKILL. Any Go duration. |
 | `max_restarts` | `0` (unlimited) | Caps *automatic* restarts under `on-failure`/`always`. |
+| `ready` | none | A readiness probe. See below. |
 
 ## Sharing a block
 
@@ -153,6 +154,7 @@ depends_on:
   db: { condition: running }               # default — same as the list form
   migrate: { condition: completed }        # exited, any status (success or failure)
   build: { condition: completed_successfully }   # exited 0
+  cache: { condition: healthy }            # Running AND cache's own `ready:` probe passes
 ```
 
 | Condition | Satisfied when |
@@ -160,10 +162,60 @@ depends_on:
 | `running` (default) | The dependency's state is Running. |
 | `completed` | The dependency has run and exited — `Stopped` or `Failed` — whatever the status. A process that has never started does not count; it gets started first. |
 | `completed_successfully` | The dependency has run and exited 0 (`Stopped`). A `Failed` run never satisfies this, no matter how long you wait — the dependent stays down, and a line naming the dependency and the unmet condition is written to the dependent's own log so this is never a silent hang. |
+| `healthy` | The dependency is Running **and** its `ready:` probe currently reports ready. See Readiness probes below. |
 
-There is deliberately no `healthy` condition: that needs a readiness probe,
-which procs does not have. A config that names it is rejected at load with an
-error naming the three conditions above, rather than silently ignored.
+`healthy` needs the dependency to have a `ready:` probe: naming it on a
+probe-less dependency would otherwise silently mean "running", and the user
+would believe they have a guarantee they do not. It's rejected at load
+instead, naming both processes. If the dependency reaches a state it can
+never come back from (e.g. `restart: no` and it exited), the dependent's log
+says why, the same as `completed_successfully`.
+
+## Readiness probes
+
+Running isn't the same as ready: an `ssh -N` tunnel is Running long before its
+forward accepts connections, and a JVM is Running minutes before its port
+answers. A `ready:` block adds a background check so `depends_on: {
+condition: healthy }` and the UI can tell the difference. A process with no
+`ready:` block is considered ready the moment it's Running — every config
+written before this existed keeps working unchanged.
+
+Exactly one of three checks, picked by which key is present:
+
+```yaml
+tunnel:
+  cmd: ssh -N ... mem-staging
+  ready: { tcp: 127.0.0.1:27016 }
+
+api:
+  cmd: mvn ...
+  ready: { http: "http://127.0.0.1:8081/health", period: 5s, initial_delay: 30s }
+
+weird:
+  cmd: ./thing
+  ready: { exec: "pgrep -f thing >/dev/null", timeout: 3s }
+```
+
+| Kind | Ready when |
+|---|---|
+| `tcp` | Dialing `host:port` succeeds (the connection is closed right away). |
+| `http` | A GET to the URL returns any 2xx or 3xx status. |
+| `exec` | The command (run through `$SHELL -c`, same as `cmd`, but with its own pipes — it never touches the process's pty) exits 0. |
+
+All other fields are optional and are Go durations, same as `stop_grace`:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `initial_delay` | `0` | Wait this long after the process reaches Running before the first check. |
+| `period` | `1s` | How often to check. |
+| `timeout` | `2s` | Per-check timeout. |
+| `failures` | `3` | Consecutive failures tolerated, once ready, before flipping back to not ready. |
+
+The first successful check flips the process to ready and logs one line; once
+ready, `failures` consecutive failed checks flip it back and log why. The
+probe never restarts or stops anything — it only reports what it observes,
+in the process's own state (`◐`/`●` in the list, the Info view's Health row)
+and to anything depending on it via `condition: healthy`.
 
 An already-satisfied one-shot is not re-run just because something depends on
 it: if `build` finished `completed_successfully` earlier in the session,

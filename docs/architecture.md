@@ -87,9 +87,15 @@ waiter re-checks before it deletes itself, so the request is never lost.
 **Goroutines are owned by the run that spawned them.** `run()` joins its pty
 reader before returning; the pty drain is bounded at one second because closing
 the master does not unblock a read parked on an escaped descendant — verified,
-not assumed. CPU/RSS sampling is not owned by any one run: it is a single
-goroutine belonging to `Manager` (see below), started in `New` and stopped in
-`Close` the same way every other Manager-owned goroutine is.
+not assumed. The readiness prober (`internal/proc/probe.go`) is the same
+shape: started only once a run reaches Running, stopped and joined by that
+same `run()` before it returns — unlike the pty drain this is a clean
+stop-and-wait, not a bounded best-effort one, since nothing in a single probe
+check can block past its own `timeout`. `ready` is reset every time a run
+ends, whether that run ever had a probe or not. CPU/RSS sampling is not owned
+by any one run: it is a single goroutine belonging to `Manager` (see below),
+started in `New` and stopped in `Close` the same way every other
+Manager-owned goroutine is.
 
 ## Testing notes
 
