@@ -47,7 +47,13 @@ for the deepest row, and drop back to the plain state word below that — see
 ./cmd/api` or `pnpm dev` command's actual work, running in a child of the
 shell wrapper, is included, not just the idle wrapper. These demo rows read
 near zero because the commands themselves are genuinely idle — each is a
-loop that mostly sleeps — not because of what's being sampled.)
+loop that mostly sleeps — not because of what's being sampled.
+
+A command that runs a rootless **podman** container is matched by
+`--name <container>` and sampled as that container's process tree instead,
+since the tracked `podman` client is itself idle. `--name` is required for
+this, and docker is not covered — see
+[docs/configuration.md](docs/configuration.md#containerised-processes-cpurss).)
 
 Things worth trying: `d` on `stubborn` (watch it take 3s, then die), `r` on `flaky`, `Enter` then `/` to search a log, `/` on the list to filter, `+` to maximize, `q` to quit — every child dies with it.
 

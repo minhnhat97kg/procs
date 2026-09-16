@@ -265,6 +265,37 @@ A descendant that escapes the process group (`setsid`) and holds the terminal
 open cannot be signalled by `procs`; it stops waiting for such a process after
 one second rather than hanging. `procs` still exits, and the escapee survives.
 
+## Containerised processes (CPU/RSS)
+
+CPU and memory are normally summed over the process group `procs` spawned,
+which covers anything the command forks. A container breaks that: with
+
+```yaml
+api:
+  cmd: exec podman run --rm --name mem-api --network host img mvn ...
+```
+
+the tracked process is the `podman` *client*, which sits idle at ~0% CPU and
+a few MB while the real work runs in the container — a different process
+group and cgroup, and not even a descendant of the tracked pid.
+
+`procs` handles this by name. Each sampling pass, it notes every `conmon`
+process (the per-container monitor podman leaves running) and the container
+name in its argv, and looks for `--name X` (or `--name=X`) in the configured
+`cmd`. When the two match, CPU and RSS are the sum over that container's
+process tree instead of the process group.
+
+What this means in practice:
+
+- **`--name` is required.** A container started without it is sampled exactly
+  as before: the idle client's own numbers. No error, no warning.
+- The name must be a literal in `cmd`. A name produced by shell expansion
+  (`--name $SERVICE`) is not resolved — `procs` never runs the shell to find
+  out what it becomes.
+- **Podman only.** Docker and plain containerd have a different supervisor
+  argv shape and are not detected; they fall back to the process group too.
+- Non-container commands are entirely unaffected.
+
 ## Settings file (chart setting) {#chart-setting}
 
 Separate from `procs.yaml` (which describes *what to run*), `procs` reads one

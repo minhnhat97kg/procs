@@ -119,6 +119,18 @@ without walking any process tree. This is why a naive fix (gopsutil's
 `Children()`) was rejected: it globs and re-reads every `/proc/*/stat` on the
 machine per call, per tracked process, per tick. CPU is an interval rate
 (jiffies consumed since the previous tick), not a since-process-start average.
-This is Linux-only: `sampler_linux.go` does the `/proc` read (`//go:build
+One exception to the pgid rule: a containerised command (`podman run --name
+X ...`) is *not* in the tracked process's group, cgroup or ancestry — the
+tracked pid is the idle podman client. The same pass therefore also builds a
+parent->children index and a container-name -> conmon-pid map (one extra
+`cmdline` read per `conmon` process, a handful per machine), and a tracked
+process whose `cmd` names a live container is summed over conmon's
+descendants instead. The subtree walk carries a visited set: `/proc` is read
+non-atomically, so a stale or reparented ppid can leave a cycle in the index
+and a naive walk would spin the Manager's sampling goroutine forever. The
+`/proc` read sits behind `readProcs`, an atomic func-value seam so tests can
+feed a synthetic snapshot without podman; it is atomic rather than a plain
+var because several tests leave a Manager (and its sampler) running past
+their own end. This is Linux-only: `sampler_linux.go` does the `/proc` read (`//go:build
 linux`), and `sampler_other.go` (`//go:build !linux`) is a no-op that leaves
 CPU/RSS at 0 on every other platform.
