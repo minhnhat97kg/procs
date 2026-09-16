@@ -47,6 +47,7 @@ type Process struct {
 	consecutive int       // restarts since the last run that lasted >= stableAfter
 	runStarted  time.Time // set when a run (manual or automatic) begins Starting
 	userStopped bool
+	waitingOn   string        // dependency this process is parked on, for the UI; "" when not waiting
 	runningGen  uint64        // incremented in setState whenever the new state is Running; see waitRunning.
 	done        chan struct{} // closed when the current run's Wait returned
 
@@ -487,6 +488,15 @@ func (p *Process) Wait() <-chan struct{} {
 
 func (p *Process) Logs() []string { return p.logs.Lines() }
 
+// setWaitingOn records which dependency is holding this process back, so the
+// UI can say why a row is Pending instead of showing a bare "pend". Cleared
+// with "" once the wait ends, however it ended.
+func (p *Process) setWaitingOn(s string) {
+	p.mu.Lock()
+	p.waitingOn = s
+	p.mu.Unlock()
+}
+
 func (p *Process) Snapshot() Snapshot {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -508,6 +518,7 @@ func (p *Process) Snapshot() Snapshot {
 		CPU:       p.cpu,
 		RSS:       p.rss,
 		Cmd:       p.cfg.Cmd,
+		WaitingOn: p.waitingOn,
 		Cwd:       p.cfg.Cwd,
 		Env:       env,
 	}

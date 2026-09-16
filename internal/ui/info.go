@@ -57,6 +57,9 @@ func infoContent(p proc.Snapshot) string {
 		infoRow("Restarts", strconv.Itoa(p.Restarts)),
 		infoRow("Exit code", formatExit(p)),
 	}
+	if p.WaitingOn != "" {
+		rows = append(rows, infoRow("Waiting on", p.WaitingOn))
+	}
 	if len(p.DependsOn) > 0 {
 		rows = append(rows, infoListRows("Depends on", p.DependsOn)...)
 	}

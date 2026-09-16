@@ -386,6 +386,7 @@ func (m *Manager) startOne(name string) error {
 					ok = false
 					break
 				}
+				p.setWaitingOn(d.Name)
 				satisfied, unmet := dp.waitFor(d.Condition, m.closed)
 				if !satisfied {
 					ok = false // dependency was stopped by the user, the manager closed, or (unmet != "") permanently unsatisfiable
@@ -402,6 +403,7 @@ func (m *Manager) startOne(name string) error {
 					break
 				}
 			}
+			p.setWaitingOn("")
 			if ok {
 				p.startIfNotStopped()
 			}

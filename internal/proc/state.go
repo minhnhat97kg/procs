@@ -91,9 +91,10 @@ type Snapshot struct {
 	CPU float64
 	RSS uint64 // bytes
 
-	Cmd string
-	Cwd string
-	Env map[string]string // copy of the config's map; UI must not alias config state
+	WaitingOn string // dependency currently blocking a Pending process, "" otherwise
+	Cmd       string
+	Cwd       string
+	Env       map[string]string // copy of the config's map; UI must not alias config state
 }
 
 type EventKind int

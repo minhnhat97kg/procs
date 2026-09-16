@@ -70,3 +70,31 @@ func TestFormatCPUCompactAlwaysFitsFiveCells(t *testing.T) {
 		t.Errorf("a multi-core reading must not be clamped: got %q", got)
 	}
 }
+
+// A Pending row used to read "pend 0.0% 0.0M" with no hint of its blocker —
+// and since the tree nests under the FIRST dependency, the visible parent can
+// be one that is already running. Show the blocker in place of the dead
+// metrics.
+func TestPendingRowNamesItsBlocker(t *testing.T) {
+	waiting := proc.Snapshot{Name: "api", State: proc.Pending, WaitingOn: "deps"}
+	row := stripANSI(rowText(waiting, "   ├─ ", 44, true))
+	if !strings.Contains(row, "wait") || !strings.Contains(row, "deps") {
+		t.Fatalf("row does not name the blocker: %q", row)
+	}
+	if strings.Contains(row, "0.0%") {
+		t.Fatalf("a waiting row should not show dead metrics: %q", row)
+	}
+	// still fits, and a running row is unaffected
+	if w := lipgloss.Width(rowText(waiting, "   ├─ ", 44, true)); w > 44 {
+		t.Fatalf("row is %d cells, want <= 44", w)
+	}
+	running := proc.Snapshot{Name: "api", State: proc.Running, CPU: 2.5, RSS: 128 << 20}
+	if r := stripANSI(rowText(running, "", 44, true)); !strings.Contains(r, "2.5%") {
+		t.Fatalf("running row lost its metrics: %q", r)
+	}
+	// Pending with nothing recorded falls back to the plain state word
+	idle := proc.Snapshot{Name: "api", State: proc.Pending}
+	if r := stripANSI(rowText(idle, "", 44, true)); !strings.Contains(r, "pend") {
+		t.Fatalf("pending-without-blocker should still read pend: %q", r)
+	}
+}

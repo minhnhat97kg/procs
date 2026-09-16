@@ -248,6 +248,17 @@ func rowText(p proc.Snapshot, prefix string, innerW int, metrics bool) string {
 		// value (deps, then the restart count) before the name is truncated.
 		// A fixed-width name column would push the state off the row instead.
 		avail := innerW - lipgloss.Width(prefix) - 2 - 1 - lipgloss.Width(full)
+		if p.State == proc.Pending && p.WaitingOn != "" {
+			// What it is blocked on beats every other optional field here,
+			// for the same reason as the metrics branch below.
+			blocker := " →" + p.WaitingOn
+			if avail-lipgloss.Width(blocker) < minNameWidth {
+				blocker = ""
+			}
+			n := max(minNameWidth, avail-lipgloss.Width(blocker))
+			return prefix + fmt.Sprintf("%s %s %s%s", icon, padCells(p.Name, n),
+				stateStyle(full).Render("waiting"), dimStyle.Render(blocker))
+		}
 		extra := ""
 		if deps := len(p.DependsOn) - 1; deps > 0 {
 			if e := fmt.Sprintf(" +%d deps", deps); avail-lipgloss.Width(e) >= minNameWidth {
@@ -272,6 +283,16 @@ func rowText(p proc.Snapshot, prefix string, innerW int, metrics bool) string {
 	}
 	n := max(minNameWidth, innerW-lipgloss.Width(prefix)-metricsFixedWidth)
 	nameField := padCells(name, n)
+	// A process parked on a dependency has no meaningful CPU or memory, so the
+	// two metric columns carry what it is actually waiting for instead —
+	// otherwise the row reads "pend 0.0% 0.0M" with no hint of the blocker,
+	// and the tree (which nests under the FIRST dependency) can even point at
+	// one that is already running.
+	if p.State == proc.Pending && p.WaitingOn != "" {
+		stateField := stateStyle(full).Render("wait")
+		blocker := padCells("→"+p.WaitingOn, metricsFixedWidth-8)
+		return prefix + fmt.Sprintf("%s %s %s %s", icon, nameField, stateField, dimStyle.Render(blocker))
+	}
 	stateField := stateStyle(full).Render(fmt.Sprintf("%-4s", stateAbbrev[full]))
 	cpu := formatCPUCompact(p.CPU)
 	mem := formatMBCompact(p.RSS)
