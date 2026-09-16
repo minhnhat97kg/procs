@@ -419,3 +419,35 @@ func TestFindNothingFoundIsClearError(t *testing.T) {
 		t.Fatalf("want a clear not-found error, got %v", err)
 	}
 }
+
+// A shared block needs somewhere to live that is not itself a process. Without
+// an extension key it has to hang off a real entry, so deleting that process
+// silently breaks every entry that merged it.
+func TestExtensionKeysAreNotProcesses(t *testing.T) {
+	p := write(t, t.TempDir(), `
+x-common: &base
+  restart: on-failure
+  stop_grace: 5s
+api:
+  cmd: echo api
+  <<: *base
+web:
+  cmd: echo web
+  <<: *base
+`)
+	cfgs, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfgs) != 2 {
+		t.Fatalf("want 2 processes, got %d: %+v", len(cfgs), cfgs)
+	}
+	for _, c := range cfgs {
+		if c.Name == "x-common" {
+			t.Fatal("x- key became a process")
+		}
+		if c.Restart != proc.RestartOnFailure || c.StopGrace != 5*time.Second {
+			t.Fatalf("%s did not inherit the merged block: %+v", c.Name, c)
+		}
+	}
+}

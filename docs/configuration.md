@@ -40,6 +40,22 @@ on-failure, always`. A bad config exits 2 without opening the TUI.
 | `stop_grace` | `10s` | How long SIGTERM gets before SIGKILL. Any Go duration. |
 | `max_restarts` | `0` (unlimited) | Caps *automatic* restarts under `on-failure`/`always`. |
 
+## Sharing a block
+
+A top-level key beginning with `x-` is not a process — it exists to hold a YAML
+anchor that real entries merge in, the same convention docker-compose uses:
+
+```yaml
+x-service: &svc
+  restart: on-failure
+  stop_grace: 5s
+
+api: { cmd: go run ./cmd/api, <<: *svc }
+web: { cmd: pnpm dev, <<: *svc, depends_on: [api] }
+```
+
+Anchors, aliases and `<<` merge keys all work anywhere in the file.
+
 Unknown keys are rejected: `procs.yaml: api: unknown field "command"`.
 
 ## Anchors and aliases

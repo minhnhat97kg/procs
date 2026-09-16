@@ -124,6 +124,14 @@ func load(path, envFile string) ([]proc.Config, error) {
 	var cfgs []proc.Config
 	for i := 0; i < len(root.Content); i += 2 {
 		name := root.Content[i].Value
+		// An "x-" key is not a process: it exists to hold a YAML anchor that
+		// real entries merge in, which is the only way to write a shared block
+		// once. The same convention docker-compose uses for extension fields.
+		// Without this a shared block has to hang off some real process, so
+		// deleting that process would silently break every entry merging it.
+		if strings.HasPrefix(name, "x-") {
+			continue
+		}
 		var e entry
 		dec := yaml.NewDecoder(nodeReader(root.Content[i+1]))
 		dec.KnownFields(true)
