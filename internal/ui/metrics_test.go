@@ -402,3 +402,69 @@ func TestZoomFallsBackToPeakScaling(t *testing.T) {
 		t.Errorf("zoomed: the peak should reach the top row, got %q", memTop(zoomed))
 	}
 }
+
+// TestTimelineCaptionAlignsWithThePlot: "1m ago" describes the oldest
+// plotted column, so it has to start where the plot starts — not at the
+// frame edge, which put it under the axis labels instead, six columns left
+// of the sample it names.
+func TestTimelineCaptionAlignsWithThePlot(t *testing.T) {
+	hist := make([]proc.Sample, 60)
+	for i := range hist {
+		hist[i] = proc.Sample{CPU: 45, RSS: 2648 << 20}
+	}
+	out := metricsContent(proc.Snapshot{Name: "s", CPU: 45, RSS: 2648 << 20}, hist, 76, 14, "braille", false)
+	lines := strings.Split(stripANSI(out), "\n")
+
+	var baseline, caption string
+	for i, l := range lines {
+		if strings.Contains(l, "┼") && baseline == "" {
+			baseline = l
+			if i+1 < len(lines) {
+				caption = lines[i+1]
+			}
+		}
+	}
+	if baseline == "" || !strings.Contains(caption, "ago") {
+		t.Fatalf("no baseline/caption pair in:\n%s", stripANSI(out))
+	}
+	plotStart := strings.Index(baseline, "┼") + 1
+	capStart := len(caption) - len(strings.TrimLeft(caption, " "))
+	if capStart != plotStart {
+		t.Errorf("caption starts at column %d, plot at %d\n%s\n%s", capStart, plotStart, baseline, caption)
+	}
+}
+
+// TestTraceIsContinuousAcrossZeroSamples: a sample of exactly 0 is data —
+// "idle" — and must sit on the baseline. Dropping it left holes in the
+// trace, which reads as a rendering fault rather than as a quiet process.
+func TestTraceIsContinuousAcrossZeroSamples(t *testing.T) {
+	// A run of zeros, not an alternating one: a braille column packs two
+	// samples, so a single zero beside a non-zero still lights the cell and
+	// would hide the bug.
+	hist := make([]proc.Sample, 60)
+	for i := range hist {
+		cpu := 45.0
+		if i >= 20 && i < 34 {
+			cpu = 0 // the process went idle for a stretch
+		}
+		hist[i] = proc.Sample{CPU: cpu, RSS: 2648 << 20}
+	}
+	out := stripANSI(metricsContent(proc.Snapshot{Name: "s"}, hist, 76, 14, "braille", false))
+	for _, l := range strings.Split(out, "\n") {
+		i := strings.Index(l, "┼")
+		if i < 0 {
+			continue
+		}
+		plot := string([]rune(l)[i+1:])
+		// Leading "─" is the part of the window with no samples yet. Past
+		// the first plotted cell, a "─" or a blank means a real sample was
+		// rounded away — the axis rule and an idle process must not look
+		// the same.
+		rest := strings.TrimLeft(plot, "─")
+		if j := strings.IndexAny(rest, "─ "); j >= 0 {
+			t.Fatalf("gap at column %d of the plotted trace: %q", j, rest)
+		}
+		return
+	}
+	t.Fatal("no baseline row found")
+}

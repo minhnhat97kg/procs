@@ -112,7 +112,7 @@ func metricsContent(sel proc.Snapshot, hist []proc.Sample, innerW, innerH int, m
 	lines = append(lines, cpuHeader)
 	lines = append(lines, cpuLines...)
 	if showExtras {
-		lines = append(lines, timelineLine(len(hist), innerW))
+		lines = append(lines, timelineLine(len(hist), innerW, chartGutter(cpuScale, formatCPUCompactTrim, true)))
 	}
 	lines = append(lines, rssHeader)
 	lines = append(lines, rssLines...)
@@ -180,14 +180,30 @@ func levelColor(ratio float64) lipgloss.Style {
 // timelineLine is the "<window> ago ... now" caption drawn once, under the
 // CPU chart only — the same window applies to MEM's chart, so a second copy
 // would only be noise.
-func timelineLine(nSamples, width int) string {
+// indent is the width of the chart's axis-label gutter plus its axis glyph,
+// so "1m ago" lands under the oldest plotted column rather than under the
+// scale labels — the caption describes the plot, not the whole line.
+func timelineLine(nSamples, width, indent int) string {
 	left := formatWindow(nSamples) + " ago"
 	right := "now"
-	pad := width - lipgloss.Width(left) - lipgloss.Width(right)
+	indent = clampInt(indent, 0, max(0, width-lipgloss.Width(left)-lipgloss.Width(right)-1))
+	plotW := width - indent
+	pad := plotW - lipgloss.Width(left) - lipgloss.Width(right)
 	if pad < 1 {
 		pad = 1
 	}
-	return dimStyle.Render(padCells(left+strings.Repeat(" ", pad)+right, width))
+	line := strings.Repeat(" ", indent) + left + strings.Repeat(" ", pad) + right
+	return dimStyle.Render(padCells(line, width))
+}
+
+// chartGutter is the width chartLines reserves for axis labels, plus the one
+// column its axis glyph occupies. Kept next to chartLines so the caption and
+// the plot cannot drift apart.
+func chartGutter(scale float64, scaleFmt func(float64) string, showLabels bool) int {
+	if !showLabels {
+		return 0
+	}
+	return max(lipgloss.Width(scaleFmt(scale)), lipgloss.Width("0")) + 1
 }
 
 // chartLines renders one series' area chart as `rows` lines of exactly
@@ -205,7 +221,7 @@ func chartLines(vals []float64, scale float64, width, rows int, mode string, sho
 	gutter := 0
 	if showLabels {
 		topLabel, botLabel = scaleFmt(scale), "0"
-		gutter = max(lipgloss.Width(topLabel), lipgloss.Width(botLabel))
+		gutter = chartGutter(scale, scaleFmt, true) - 1 // the axis glyph is added below
 	}
 	plotWidth := max(0, width-gutter-1)
 
@@ -268,11 +284,13 @@ func braillePlot(vals []float64, scale float64, plotWidth, rows int) [][]string 
 			return 0
 		}
 		l := int(math.Round(v / scale * float64(totalDots)))
-		if l == 0 && v > 0 {
-			// Scaling against the whole machine puts an ordinary process
-			// far below one dot's worth. Rounding that to nothing draws an
-			// empty pane, which reads as "no data" rather than "quiet" —
-			// so any non-zero sample keeps the baseline dot lit.
+		if l == 0 {
+			// Every sample that exists sits on the baseline at worst; only a
+			// column with no sample yet is left blank. Rounding a real
+			// sample away breaks the trace into scattered dots that read as
+			// a rendering fault, and it makes "idle" indistinguishable from
+			// "no data" — which matters most under the host scale, where an
+			// ordinary process is far below one dot's worth.
 			l = 1
 		}
 		return clampInt(l, 0, totalDots)
@@ -391,8 +409,8 @@ func blockPlot(vals []float64, scale float64, plotWidth, rows int) [][]string {
 		idx := 0
 		if scale > 0 {
 			idx = clampInt(int(math.Round(ratio*float64(len(blockLevels)-1))), 0, len(blockLevels)-1)
-			if idx == 0 && val > 0 {
-				idx = 1 // see dotLevel: a quiet process is not no data
+			if idx == 0 {
+				idx = 1 // see dotLevel: a sample that exists is never blank
 			}
 		}
 		line[pad+i] = levelColor(ratio).Render(string(blockLevels[idx]))
