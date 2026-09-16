@@ -23,13 +23,13 @@ type Backend interface {
 	StartAll(ctx context.Context) error
 	StopAll(ctx context.Context) error
 	Subscribe() (<-chan Event, func())
-	Close() error
+	Close()
 }
 ```
 
-There is no reference to `Manager` anywhere in `internal/ui`. A daemon mode — a
-background `procs` plus an `attach` client — needs a second `Backend` speaking
-over a socket and no UI changes at all. Keep it that way.
+There is no reference to `Manager` anywhere in `internal/ui`. That is what
+made daemon mode (below) a second `Backend` speaking over a socket and no UI
+changes at all. Keep it that way.
 
 ## Data flow
 
@@ -134,3 +134,69 @@ var because several tests leave a Manager (and its sampler) running past
 their own end. This is Linux-only: `sampler_linux.go` does the `/proc` read (`//go:build
 linux`), and `sampler_other.go` (`//go:build !linux`) is a no-op that leaves
 CPU/RSS at 0 on every other platform.
+
+## The daemon {#the-daemon}
+
+`procs up -d` runs the same stack with nobody watching it, and `procs attach`
+points the same TUI at it later. Nothing in `internal/ui` knows which it is
+talking to: `internal/daemon` is one `Backend` implementation (`Client`, over
+a socket) and one server that holds a real `*proc.Manager`. If a daemon
+feature ever needs a change in `internal/ui`, the change is in the wrong
+package.
+
+```
+procs attach ── ui.Run(Backend) ── daemon.Client ─┐
+                                                  │ unix socket, NDJSON
+procs up -d ──> procs up --daemon-serve ── daemon.Serve ── *proc.Manager ── children
+```
+
+Detaching is a re-exec of this binary with the hidden `--daemon-serve`, in a
+new session (`Setsid`) with stdio on `/dev/null` — not a fork, so there is no
+half-initialised runtime to reason about, and closing the launching terminal
+cannot signal it. The parent polls the socket until it accepts (bounded,
+10s) before printing success: a `-d` that returns before the daemon is
+reachable makes every `procs up -d && procs start x` racy.
+
+### Wire protocol
+
+Newline-delimited JSON, both directions, over one connection:
+
+```
+client -> server   {"id":7,"method":"Start","name":"api"}
+server -> client   {"id":7}                                 // ok, no value
+server -> client   {"id":7,"err":"unknown process: api"}     // failed
+server -> client   {"id":7,"result":[{"Name":"api",...}]}    // List/Logs/History
+server -> client   {"id":0,"event":{"Kind":1,"Name":"api","Line":"..."}}
+```
+
+`method` is the `Backend` method name verbatim, plus `Subscribe` (turns on
+event pushes for that connection) and `Down` (stop everything, then exit).
+`id` is a per-connection counter; `id` 0 is reserved for unsolicited event
+pushes. That is the entire protocol — no version negotiation, no framing
+beyond the newline, no auth beyond the socket's mode. The socket lives at
+`$XDG_RUNTIME_DIR/procs/<project>-<hash of the config's absolute path>.sock`
+(or `/tmp/procs-$UID/`), directory 0700 and socket 0600, and a directory not
+owned by the current uid is refused: whoever can connect can run arbitrary
+commands.
+
+Log backfill needs no protocol support. The UI re-reads `Logs(name)` rather
+than accumulating pushed lines (see *Data flow* above), so a client that
+attaches to a week-old daemon gets the whole ring on its first read; events
+remain a hint, never the data.
+
+### Locking and slow clients
+
+The server takes no lock of its own around a `Manager` call — every request
+is handled in its own goroutine straight against the Manager, which locks
+itself — so nothing here can invert against `Manager.mu`. Its only mutex
+guards the connection set, and is never held across a Manager call.
+
+Each connection has one writer goroutine behind a bounded queue (256
+frames). A reply blocks until the connection dies, because someone is
+waiting for it; an *event* is dropped when the queue is full, the same trade
+`Manager.emit` already makes one layer down. What a drop costs is the hint
+that something changed, not data — the UI re-reads `List()`/`Logs()` on its
+own tick — and it is what keeps one wedged client from stalling the Manager
+or anyone else's events. Subscriber channels are never closed on the client
+side either: a closed channel would make the UI's `select` spin. `Done()` is
+the death signal, and `procs attach` turns it into a clean exit.

@@ -20,6 +20,23 @@ procs --no-tui   # merged logs on stdout, Ctrl+C stops everything
 procs ls         # show what would run
 ```
 
+Or leave it running in the background and come and go:
+
+```
+procs up -d          # start the stack detached; prints its socket
+procs attach         # open the TUI on it (closing the TUI leaves it running)
+procs start web      # start web and what it depends on
+procs stop db        # stop db and everything that depends on it
+procs restart api --only   # exactly api, no cascade either way
+procs up web         # bring up just web (and its dependencies)
+procs down           # stop everything and shut the daemon down
+```
+
+One daemon per config file, so several projects can run at once; `procs
+attach` in a project directory finds its own. See
+[docs/architecture.md](docs/architecture.md#the-daemon) for the socket and
+the wire protocol.
+
 ## Try it
 
 ```bash
