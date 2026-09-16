@@ -85,6 +85,12 @@ type Config struct {
 	// sees: Env (this process's own env: block) beats the real environment,
 	// which beats DotEnv. See Process.run.
 	DotEnv map[string]string
+	// LogFile is where this process's output is appended, in addition to the
+	// in-memory ring, or "" for the ring only (the default). It is always an
+	// absolute path by the time it gets here: internal/config resolves it
+	// against the config file's directory, the same base cwd uses. See
+	// Process.run / logfile.go.
+	LogFile string
 	// Probe is the readiness probe this process runs while Running, or nil
 	// for a process considered ready the moment it is Running (every config
 	// written before probes existed). See Probe and Process.runProbe.

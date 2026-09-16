@@ -30,6 +30,7 @@ type entry struct {
 	// the top-level process map — since a Go map decoded directly would
 	// randomise the tree in internal/ui/tree.go between renders.
 	DependsOn   yaml.Node   `yaml:"depends_on"`
+	LogLocation string      `yaml:"log_location"`
 	Restart     string      `yaml:"restart"`
 	StopGrace   string      `yaml:"stop_grace"`
 	MaxRestarts int         `yaml:"max_restarts"`
@@ -139,9 +140,19 @@ func load(path, envFile string) ([]proc.Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
+	// The top-level log_location is read in its own pass: it is a setting,
+	// not a process, and it applies to every entry regardless of where in
+	// the file it appears.
+	logDir, err := topLevelLogDir(root, base, dotenv)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
 	var cfgs []proc.Config
 	for i := 0; i < len(root.Content); i += 2 {
 		name := root.Content[i].Value
+		if name == logLocationKey {
+			continue
+		}
 		// An "x-" key is not a process: it exists to hold a YAML anchor that
 		// real entries merge in, which is the only way to write a shared block
 		// once. The same convention docker-compose uses for extension fields.
@@ -150,13 +161,20 @@ func load(path, envFile string) ([]proc.Config, error) {
 		if strings.HasPrefix(name, "x-") {
 			continue
 		}
+		// A scalar here is a top-level key that is not a process — almost
+		// always a typo of log_location, whose value is a scalar too. Say so
+		// with the file's own line number rather than letting yaml.v3 report
+		// "cannot unmarshal !!str into config.entry".
+		if n := root.Content[i+1]; n.Kind == yaml.ScalarNode {
+			return nil, fmt.Errorf("%s: line %d: %s: expected a map of settings (unknown top-level key?)", path, root.Content[i].Line, name)
+		}
 		var e entry
 		dec := yaml.NewDecoder(nodeReader(root.Content[i+1]))
 		dec.KnownFields(true)
 		if err := dec.Decode(&e); err != nil {
 			return nil, fmt.Errorf("%s: %s: %s", path, name, unknownField(err))
 		}
-		c, err := toConfig(name, e, base, dotenv)
+		c, err := toConfig(name, e, base, logDir, dotenv)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %s: %w", path, name, err)
 		}
@@ -169,7 +187,44 @@ func load(path, envFile string) ([]proc.Config, error) {
 	return cfgs, nil
 }
 
-func toConfig(name string, e entry, base string, dotenv map[string]string) (proc.Config, error) {
+const logLocationKey = "log_location"
+
+// topLevelLogDir reads the top-level `log_location:` key — a *directory*,
+// under which every process gets "<name>.log" — and returns it resolved
+// against base (the config file's directory), or "" when the key is absent.
+// It is validated but deliberately not created: a config that is loaded and
+// then rejected (`procs ls`, a bad entry further down) must not leave
+// directories behind. proc creates it on first write instead.
+func topLevelLogDir(root *yaml.Node, base string, dotenv map[string]string) (string, error) {
+	for i := 0; i < len(root.Content); i += 2 {
+		if root.Content[i].Value != logLocationKey {
+			continue
+		}
+		n := root.Content[i+1]
+		if n.Kind != yaml.ScalarNode || n.Value == "" {
+			return "", fmt.Errorf("line %d: %s: must be a directory path", n.Line, logLocationKey)
+		}
+		dir := resolveUnder(n.Value, base, dotenv)
+		if st, err := os.Stat(dir); err == nil && !st.IsDir() {
+			return "", fmt.Errorf("line %d: %s: %s is not a directory (the top-level %s is a directory; use a per-process %s for a file)", n.Line, logLocationKey, dir, logLocationKey, logLocationKey)
+		}
+		return dir, nil
+	}
+	return "", nil
+}
+
+// resolveUnder expands ${VAR} (same rule as everywhere else — see
+// expandBraced) and resolves a relative result against base, the config
+// file's directory, exactly as `cwd` is resolved.
+func resolveUnder(p, base string, dotenv map[string]string) string {
+	p = expandBraced(p, dotenv)
+	if filepath.IsAbs(p) {
+		return filepath.Clean(p)
+	}
+	return filepath.Join(base, p)
+}
+
+func toConfig(name string, e entry, base, logDir string, dotenv map[string]string) (proc.Config, error) {
 	if e.Cmd == "" {
 		return proc.Config{}, errors.New("cmd is required")
 	}
@@ -215,6 +270,18 @@ func toConfig(name string, e entry, base string, dotenv map[string]string) (proc
 		return proc.Config{}, fmt.Errorf("max_restarts: must be >= 0, got %d", e.MaxRestarts)
 	}
 	c.MaxRestarts = e.MaxRestarts
+	// Per-process log_location is a *file* and wins over the top-level
+	// directory; without either, this process keeps the in-memory ring only.
+	switch {
+	case e.LogLocation != "":
+		f := resolveUnder(e.LogLocation, base, dotenv)
+		if st, err := os.Stat(f); err == nil && st.IsDir() {
+			return proc.Config{}, fmt.Errorf("%s: %s is a directory, expected a file (only the top-level %s is a directory)", logLocationKey, f, logLocationKey)
+		}
+		c.LogFile = f
+	case logDir != "":
+		c.LogFile = filepath.Join(logDir, name+".log")
+	}
 	probe, err := parseReady(e.Ready)
 	if err != nil {
 		return proc.Config{}, err
