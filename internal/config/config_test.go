@@ -121,6 +121,71 @@ func TestLoadMissingFileIsPrefixed(t *testing.T) {
 	}
 }
 
+// TestDependsOnRejectsHealthy: process-compose configs use `condition:
+// healthy`, which needs a readiness probe procs does not have. Porting such
+// a config must fail loudly at load, naming the three conditions procs
+// actually supports, rather than silently treating healthy as one of them.
+func TestDependsOnRejectsHealthy(t *testing.T) {
+	p := write(t, t.TempDir(), "a:\n  cmd: x\nb:\n  cmd: y\n  depends_on:\n    a: { condition: healthy }\n")
+	_, err := Load(p)
+	if err == nil {
+		t.Fatal("expected an error for condition: healthy")
+	}
+	for _, want := range []string{"running", "completed", "completed_successfully"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error %q does not name valid condition %q", err, want)
+		}
+	}
+}
+
+// TestDependsOnMapPreservesFileOrder: the map form must decode to the same
+// order the file wrote it in, not Go map iteration order — internal/ui/
+// tree.go nests a process under DependsOn[0]. Run many times: a randomised
+// map iteration would only be caught some of the time.
+func TestDependsOnMapPreservesFileOrder(t *testing.T) {
+	body := `
+alpha:
+  cmd: x
+beta:
+  cmd: x
+gamma:
+  cmd: x
+app:
+  cmd: x
+  depends_on:
+    gamma: { condition: completed }
+    alpha: { condition: running }
+    beta: { condition: completed_successfully }
+`
+	for i := 0; i < 50; i++ {
+		p := write(t, t.TempDir(), body)
+		cfgs, err := Load(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var app proc.Config
+		for _, c := range cfgs {
+			if c.Name == "app" {
+				app = c
+			}
+		}
+		want := []string{"gamma", "alpha", "beta"}
+		if len(app.DependsOn) != len(want) {
+			t.Fatalf("run %d: DependsOn = %+v, want %v", i, app.DependsOn, want)
+		}
+		for j, w := range want {
+			if app.DependsOn[j].Name != w {
+				t.Fatalf("run %d: DependsOn[%d].Name = %q, want %q (order not preserved)", i, j, app.DependsOn[j].Name, w)
+			}
+		}
+		if app.DependsOn[0].Condition != proc.DepCompleted ||
+			app.DependsOn[1].Condition != proc.DepRunning ||
+			app.DependsOn[2].Condition != proc.DepCompletedSuccessfully {
+			t.Fatalf("run %d: conditions = %+v", i, app.DependsOn)
+		}
+	}
+}
+
 func TestFindWalksUpToGitRoot(t *testing.T) {
 	root := t.TempDir()
 	if err := os.Mkdir(filepath.Join(root, ".git"), 0o755); err != nil {
