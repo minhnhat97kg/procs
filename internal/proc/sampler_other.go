@@ -2,11 +2,11 @@
 
 package proc
 
-// readProcGroups is a no-op on non-Linux: group-aware /proc sampling is
+// readProcSnapshot is a no-op on non-Linux: group-aware /proc sampling is
 // Linux-only for now (see sampler_linux.go — it depends on /proc's layout,
 // which has no equivalent this package uses elsewhere). Every tracked
 // process's pgid simply comes back absent from the (empty) result, so
 // sampler.tick zeroes CPU/RSS for everyone instead of reading garbage.
-func readProcGroups() (map[int]groupStats, error) {
-	return nil, nil
+func readProcSnapshot() (procSnapshot, error) {
+	return procSnapshot{}, nil
 }

@@ -3,6 +3,7 @@ package proc
 import (
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -27,7 +28,35 @@ type procStat struct {
 	rssPages     uint64
 }
 
-// readProcGroups is implemented per-platform: sampler_linux.go reads /proc
+// procSnapshot is everything one /proc pass yields. groups is the original
+// pgid attribution; the other three exist only for containerised processes,
+// where the tracked pid (a podman client) shares no group, cgroup or
+// ancestry with the container's real processes — the only link back is
+// conmon, which names its container in its own argv.
+type procSnapshot struct {
+	groups   map[int]groupStats // by pgid
+	byPid    map[int]groupStats // by pid, for subtree sums
+	children map[int][]int      // ppid -> child pids
+	conmon   map[string]int     // container name -> that container's conmon pid
+}
+
+// procReader is the sampler's single seam, swapped by tests to feed
+// synthetic /proc data. A func value rather than an interface: there is
+// exactly one real implementation per platform and nothing else to vary.
+//
+// It is atomic because several tests in this package intentionally leave a
+// Manager running past their own end, so a swap always races at least one
+// live sampling goroutine; a plain package var trips -race.
+type procReader func() (procSnapshot, error)
+
+var readProcs atomic.Pointer[procReader]
+
+func init() {
+	r := procReader(readProcSnapshot)
+	readProcs.Store(&r)
+}
+
+// readProcSnapshot is implemented per-platform: sampler_linux.go reads /proc
 // in one pass; sampler_other.go is a no-op (see its comment).
 
 // parseProcStat parses the content of one /proc/[pid]/stat file. Field 2
@@ -125,7 +154,7 @@ func (s *sampler) run() {
 // own p.mu, held only across a couple of field reads/writes — never across
 // emit or a channel wait.
 func (s *sampler) tick(elapsed time.Duration) {
-	groups, err := readProcGroups()
+	snap, err := (*readProcs.Load())()
 	if err != nil {
 		// Best-effort: keep last tick's readings rather than zeroing every
 		// tracked process over one transient /proc read error.
@@ -141,7 +170,15 @@ func (s *sampler) tick(elapsed time.Duration) {
 		var cur groupStats
 		var live bool
 		if running && pid != 0 {
-			cur, live = groups[pid]
+			// p.cfg is written once in newProcess and never mutated.
+			if name := commandContainerName(p.cfg.Cmd); name != "" {
+				if cpid, ok := snap.conmon[name]; ok {
+					cur, live = sumSubtree(snap.children, snap.byPid, cpid)
+				}
+			}
+			if !live {
+				cur, live = snap.groups[pid]
+			}
 		}
 		if !live {
 			// Not running, or its pgid has no live members this tick (just

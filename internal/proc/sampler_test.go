@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -495,5 +496,93 @@ func TestSumSubtreeTerminatesOnACycle(t *testing.T) {
 
 	if _, ok := sumSubtree(children, byPid, 99); ok {
 		t.Fatal("a root with no children reported ok; the caller must be able to fall back")
+	}
+}
+
+// TestSamplerAttributesAContainerSubtree is the whole feature end to end,
+// with no podman involved: readProcs — the one seam this change introduces,
+// a package-level func value holding the /proc pass — is swapped for a fake
+// that returns a synthetic snapshot. The tracked process is a real, running,
+// idle `sleep`, so everything from Manager.tick down (running/pid checks,
+// prev bookkeeping, recordSample) is the production path; only the /proc
+// read is faked.
+//
+// A second process whose --name matches no conmon must fall back to its own
+// pgid sum, which is why the fake is told the real pid once it is known.
+func TestSamplerAttributesAContainerSubtree(t *testing.T) {
+	skipIfNotLinux(t)
+	oldInterval := sampleInterval
+	sampleInterval = 20 * time.Millisecond
+	oldRead := readProcs.Load()
+	t.Cleanup(func() { sampleInterval = oldInterval; readProcs.Store(oldRead) })
+
+	const conmonPid = 900
+	var ticks atomic.Int64
+	var fallbackPid atomic.Int64 // the real pid of the "plain" process
+	fake := procReader(func() (procSnapshot, error) {
+		n := uint64(ticks.Add(1))
+		snap := procSnapshot{
+			groups: map[int]groupStats{},
+			byPid: map[int]groupStats{
+				conmonPid: {jiffies: 5 * n, rss: 1 << 20}, // conmon itself: excluded
+				901:       {jiffies: 100 * n, rss: 500 << 20},
+				902:       {jiffies: 20 * n, rss: 50 << 20},
+			},
+			children: map[int][]int{conmonPid: {901}, 901: {902}},
+			conmon:   map[string]int{"mem-api": conmonPid},
+		}
+		if pid := int(fallbackPid.Load()); pid != 0 {
+			snap.groups[pid] = groupStats{jiffies: 7 * n, rss: 3 << 20}
+		}
+		return snap, nil
+	})
+	readProcs.Store(&fake)
+
+	m := newSamplerTestManager(t, []Config{
+		{Name: "api", Cmd: "sleep 60 # podman run --rm --name mem-api img"},
+		{Name: "plain", Cmd: "sleep 60 # podman run --name absent-container img"},
+	})
+	for _, n := range []string{"api", "plain"} {
+		if err := m.Start(n); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, m, n, Running, 5*time.Second)
+	}
+	p, err := m.get("plain")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.mu.Lock()
+	fallbackPid.Store(int64(p.pid))
+	p.mu.Unlock()
+
+	// Poll rather than sleep a fixed number of intervals: the assertion is
+	// about which pids were summed, not about how fast the machine ticks.
+	const wantRSS = uint64(550) << 20 // 901 + 902, conmon excluded
+	deadline := time.Now().Add(30 * time.Second)
+	var got Snapshot
+	for time.Now().Before(deadline) {
+		got = snap(m, "api")
+		if got.RSS == wantRSS && got.CPU > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got.RSS != wantRSS {
+		t.Fatalf("RSS = %d, want %d (conmon's descendants, conmon itself excluded); a pgid-only sampler reads the idle podman client instead", got.RSS, wantRSS)
+	}
+	if got.CPU <= 0 {
+		t.Fatalf("CPU = %v, want > 0: jiffies rise across ticks in the container subtree", got.CPU)
+	}
+
+	deadline = time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		if got = snap(m, "plain"); got.RSS == uint64(3)<<20 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got.RSS != uint64(3)<<20 {
+		t.Fatalf("plain RSS = %d, want %d: a --name matching no conmon must fall back to the pgid sum", got.RSS, uint64(3)<<20)
 	}
 }
