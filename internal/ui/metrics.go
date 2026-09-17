@@ -102,33 +102,36 @@ func metricsContent(sel proc.Snapshot, hist []proc.Sample, cores []proc.CoreLoad
 	// metricsMinRows charts have theirs, which is what keeps the total at
 	// or under innerH at every height (see the arithmetic below: with
 	// avail >= 6 the body is always exactly avail + len(coreRows) lines).
-	// A side column is preferred over stealing rows: a pane split
-	// horizontally is short and wide, which is exactly the shape that can
-	// spare columns and not rows.
+	// The per-core grid takes columns, never rows: a pane split horizontally
+	// is short and wide, which is exactly the shape that can spare width and
+	// not height. The charts narrow around it.
 	var side []string
-	bodyW := innerW
-	if innerW >= coreSideMinWidth {
-		if side = coreSideColumn(cores, hostCores(), innerH); len(side) > 0 {
-			bodyW = innerW - coreColWidth - 1
+	sideW, bodyW := 0, innerW
+	if innerH > 0 {
+		if side, sideW = coreGrid(cores, hostCores(), innerH, innerW-coreGridMinBody-1); len(side) > 0 {
+			bodyW = innerW - sideW - 1
 		}
 	}
-	var coreRows []string
-	if len(side) == 0 && innerH >= coreBlockMinHeight {
-		coreRows = coreBlock(cores, hostCores(), bodyW, innerH-6)
-	}
+	// The summary rides in the CPU header's spare gap so it costs no row
+	// either; where even one grid column will not fit, that gap carries the
+	// busiest cores instead.
 	inline := ""
-	if len(side) == 0 && len(coreRows) == 0 {
-		inline = coreInline(cores, hostCores(),
-			coreInlineBudget(metricHeaderRight(sel.CPU, cpuScale, formatCPUCompactTrim), bodyW))
+	if hdr := metricHeaderRight(sel.CPU, cpuScale, formatCPUCompactTrim); len(side) > 0 {
+		inline = dimStyle.Render(coreSummary(cores, hostCores()))
+		if coreInlineBudget(hdr, bodyW) < lipgloss.Width(stripANSI(inline)) {
+			inline = ""
+		}
+	} else {
+		inline = coreInline(cores, hostCores(), coreInlineBudget(hdr, bodyW))
 	}
 	cpuHeader := metricHeader("CPU", inline, sel.CPU, cpuScale, formatCPUCompactTrim, bodyW)
 	rssHeader := metricHeader("MEM", "", float64(sel.RSS), rssScale, formatMBCompactTrim, bodyW)
 
 	if innerH < 2*metricsMinRows {
-		return strings.Join(withSide([]string{cpuHeader, rssHeader}, side, bodyW), "\n")
+		return strings.Join(withSide([]string{cpuHeader, rssHeader}, side, bodyW, sideW), "\n")
 	}
 
-	avail := innerH - len(coreRows)
+	avail := innerH
 	showExtras := avail >= 2*metricsMinRows+3
 	rows := metricsMinRows
 	if showExtras {
@@ -138,24 +141,23 @@ func metricsContent(sel proc.Snapshot, hist []proc.Sample, cores []proc.CoreLoad
 	cpuLines := chartLines(cpuVals, cpuScale, bodyW, rows, mode, true, formatCPUCompactTrim)
 	rssLines := chartLines(rssVals, rssScale, bodyW, rows, mode, showExtras, formatMBCompactTrim)
 
-	lines := make([]string, 0, 3+2*rows+len(coreRows))
+	lines := make([]string, 0, 3+2*rows)
 	lines = append(lines, cpuHeader)
-	lines = append(lines, coreRows...)
 	lines = append(lines, cpuLines...)
 	if showExtras {
 		lines = append(lines, timelineLine(len(hist), bodyW, chartGutter(cpuScale, formatCPUCompactTrim, true)))
 	}
 	lines = append(lines, rssHeader)
 	lines = append(lines, rssLines...)
-	return strings.Join(withSide(lines, side, bodyW), "\n")
+	return strings.Join(withSide(lines, side, bodyW, sideW), "\n")
 }
 
-// withSide pastes the per-core column on, when there is one.
-func withSide(lines, side []string, bodyW int) []string {
+// withSide pastes the per-core grid on, when there is one.
+func withSide(lines, side []string, bodyW, sideW int) []string {
 	if len(side) == 0 {
 		return lines
 	}
-	return joinSideColumn(lines, side, bodyW)
+	return joinSideColumn(lines, side, bodyW, sideW)
 }
 
 // metricHeaderRight is the header's right-hand group: "cur <value>", the

@@ -9,22 +9,21 @@ import "github.com/nhathuynh/procs/internal/proc"
 // on the row instead). Children of a parent, and roots themselves, keep
 // procs' own order (config order — see proc.Manager.List).
 //
-// Which parent: whatever is actually holding the process up right now
-// (Snapshot.WaitingOn) when it is waiting, else the static depends_on[0].
-// A tree that nests a blocked process under a dependency which is already
-// running says nothing; nesting it under its live blocker makes "what is
-// holding everything up" the shape of the tree itself.
+// Which parent: always the static depends_on[0]. The shape is a property of
+// the config alone, so it does not move while the stack comes up.
 //
-// The tie-break for a process with several unmet dependencies is made
-// upstream and is deterministic: proc's waiter walks depends_on in config
-// order and parks on the first entry that is not yet satisfied, publishing
-// exactly that name as WaitingOn. So the rule here is "the first unmet
-// dependency in config order", it only changes when that dependency is
-// genuinely satisfied, and the shape cannot flicker between ticks.
+// It used to re-parent a waiting process under whatever was blocking it
+// (Snapshot.WaitingOn), on the theory that this made "what is holding
+// everything up" the shape of the tree. In practice it made the tree jump:
+// with six services each declaring `tunnel, deps, infra`, they hung under
+// tunnel while tunnel was coming up, moved under deps the moment tunnel went
+// healthy, and moved back once deps finished — and because a parent is drawn
+// with its children, tunnel itself slid from third row to below the six
+// processes that depend on it. Three different shapes for one config, none
+// of them wrong on its own, all of them wrong to watch.
 //
-// This cannot introduce a cycle the static shape didn't already have:
-// WaitingOn is always one of the process's own depends_on entries, so the
-// edges chosen here are a subgraph of the DAG proc.New already validated.
+// Nothing is lost: the blocker is already on the row itself ("→deps"), which
+// is where a changing fact belongs. Only the shape had to stop changing.
 //
 // Returns visible (process indexes into procs, in tree/row order) and
 // prefixes (the tree(1)-style connector string for each row, same
@@ -47,15 +46,6 @@ func buildTree(procs []proc.Snapshot) (visible []int, prefixes []string) {
 			// An unresolvable primary dependency can't happen — proc.New
 			// validates every depends_on entry at load — but falling back to
 			// a root rather than dropping the row is the cheap safe choice.
-		}
-		// A live blocker wins over the static primary dependency. Guarded on
-		// resolvability (and on not being the process itself) for the same
-		// reason as above: an unknown name degrades to the static shape
-		// rather than dropping the row.
-		if p.WaitingOn != "" {
-			if pi, ok := idxByName[p.WaitingOn]; ok && pi != i {
-				parent = pi
-			}
 		}
 		if parent == -1 {
 			roots = append(roots, i)

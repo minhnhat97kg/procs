@@ -294,23 +294,10 @@ func parentOf(t *testing.T, procs []proc.Snapshot, visible []int, prefixes []str
 	return ""
 }
 
-// TestTreeNestsUnderBlockingDependency: a waiting process hangs off whatever
-// is actually holding it up right now, not its first static dependency.
-func TestTreeNestsUnderBlockingDependency(t *testing.T) {
-	procs := blockedFixture("cache")
-	visible, prefixes := buildTree(procs)
-	if got := parentOf(t, procs, visible, prefixes, "web"); got != "cache" {
-		t.Fatalf("web nested under %q, want the blocking dependency %q", got, "cache")
-	}
-	if len(visible) != len(procs) {
-		t.Fatalf("visible has %d rows, want %d (every process must appear once)", len(visible), len(procs))
-	}
-}
-
-// TestTreeFallsBackToStaticShape: nothing blocking (or a blocker naming a
-// process that isn't in the list) keeps the depends_on[0] shape.
-func TestTreeFallsBackToStaticShape(t *testing.T) {
-	for _, waitingOn := range []string{"", "ghost"} {
+// TestTreeShapeIgnoresWhatIsBlocking: the shape comes from the config, not
+// from which dependency happens to be unmet this second.
+func TestTreeShapeIgnoresWhatIsBlocking(t *testing.T) {
+	for _, waitingOn := range []string{"", "cache", "api", "ghost"} {
 		procs := blockedFixture(waitingOn)
 		visible, prefixes := buildTree(procs)
 		if got := parentOf(t, procs, visible, prefixes, "web"); got != "api" {
@@ -319,15 +306,17 @@ func TestTreeFallsBackToStaticShape(t *testing.T) {
 	}
 }
 
-// TestTreeShapeIsStableAcrossTicks: the same snapshot set must produce the
-// identical tree every time — a shape that flickers between ticks is unusable.
+// TestTreeShapeIsStableAcrossTicks: the shape must not move as the stack
+// comes up. Feeding the same snapshots twice only proves determinism, which
+// is not the property that was broken — this walks the states a real startup
+// passes through, which is what produced three different shapes for one
+// config.
 func TestTreeShapeIsStableAcrossTicks(t *testing.T) {
-	procs := blockedFixture("cache")
-	v1, p1 := buildTree(procs)
-	for i := 0; i < 5; i++ {
-		v2, p2 := buildTree(procs)
-		if !reflect.DeepEqual(v1, v2) || !reflect.DeepEqual(p1, p2) {
-			t.Fatalf("tick %d differs:\n%v %q\n%v %q", i, v1, p1, v2, p2)
+	want, wantPre := buildTree(blockedFixture(""))
+	for _, blocker := range []string{"api", "cache", "api", "", "cache", ""} {
+		v, p := buildTree(blockedFixture(blocker))
+		if !reflect.DeepEqual(want, v) || !reflect.DeepEqual(wantPre, p) {
+			t.Fatalf("blocker=%q reshaped the tree:\n want %v %q\n got  %v %q", blocker, want, wantPre, v, p)
 		}
 	}
 }
