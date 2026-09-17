@@ -50,7 +50,7 @@ func TestInfoViewShowsFields(t *testing.T) {
 		Restarts: 2, Since: time.Now(), DependsOn: []string{"db"},
 		Cmd: "go run ./cmd/api", Cwd: "backend", Env: map[string]string{"PORT": "8080"},
 	}
-	out := infoContent(full)
+	out := infoContent(full, 100)
 	for _, want := range []string{"running", "12043", "MB", "go run ./cmd/api", "PORT=8080"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("infoContent missing %q:\n%s", want, out)
@@ -58,7 +58,7 @@ func TestInfoViewShowsFields(t *testing.T) {
 	}
 
 	empty := proc.Snapshot{Name: "solo", State: proc.Stopped, Cmd: "true"}
-	out = infoContent(empty)
+	out = infoContent(empty, 100)
 	if strings.Contains(out, "Env") || strings.Contains(out, "Depends on") {
 		t.Fatalf("empty Env/DependsOn rows should be omitted:\n%s", out)
 	}
@@ -71,18 +71,18 @@ func TestInfoViewShowsFields(t *testing.T) {
 // has a probe, and shows the last probe error alongside "not ready".
 func TestHealthRowOnlyWithProbe(t *testing.T) {
 	ready := proc.Snapshot{Name: "api", State: proc.Running, Cmd: "x", HasProbe: true, Ready: true}
-	if out := infoContent(ready); !strings.Contains(out, "Health") || !strings.Contains(out, "ready") {
+	if out := infoContent(ready, 100); !strings.Contains(out, "Health") || !strings.Contains(out, "ready") {
 		t.Fatalf("ready probe: Health row missing or wrong:\n%s", out)
 	}
 
 	notReady := proc.Snapshot{Name: "api", State: proc.Running, Cmd: "x", HasProbe: true, Ready: false, ProbeErr: "status 503"}
-	out := infoContent(notReady)
+	out := infoContent(notReady, 100)
 	if !strings.Contains(out, "not ready") || !strings.Contains(out, "status 503") {
 		t.Fatalf("not-ready probe: Health row missing error:\n%s", out)
 	}
 
 	noProbe := proc.Snapshot{Name: "api", State: proc.Running, Cmd: "x", HasProbe: false, Ready: true}
-	if out := infoContent(noProbe); strings.Contains(out, "Health") {
+	if out := infoContent(noProbe, 100); strings.Contains(out, "Health") {
 		t.Fatalf("probe-less process should have no Health row:\n%s", out)
 	}
 }
@@ -166,5 +166,104 @@ func TestTabKeysWorkFromTheList(t *testing.T) {
 	}
 	if m.focus != panelList {
 		t.Fatal("switching tabs must not steal focus from the list")
+	}
+}
+
+// TestInfoMasksSecretEnvValues: this stack's .env carries JWT_SECRET,
+// MA_MASTER_PASSWORD and MA_ENCRYPTED_DATA_PASSWORD, and the Info pane put
+// all three on screen in full — in a terminal that gets screen-shared,
+// scrolled back and screenshotted.
+func TestInfoMasksSecretEnvValues(t *testing.T) {
+	env := map[string]string{
+		"MA_MASTER_PASSWORD": "hunter2secret",
+		"JWT_SECRET":         "s3cr3t-token-value",
+		"DB_PASSWD":          "pw",
+		"API_KEY":            "abc123",
+		"JVM_COMMON":         "-Xmx2g -XX:+UseG1GC",
+		"SPRING_PROFILES":    "local",
+	}
+	out := stripANSI(infoContent(proc.Snapshot{Name: "api", Env: env}, 120))
+	for _, leaked := range []string{"hunter2secret", "s3cr3t-token-value", "abc123"} {
+		if strings.Contains(out, leaked) {
+			t.Errorf("secret value %q is on screen:\n%s", leaked, out)
+		}
+	}
+	// The variable's existence and length must survive — "is it set at all"
+	// is the question this pane is usually asked.
+	for _, kept := range []string{"MA_MASTER_PASSWORD", "13 chars", "JVM_COMMON=-Xmx2g -XX:+UseG1GC", "SPRING_PROFILES=local"} {
+		if !strings.Contains(out, kept) {
+			t.Errorf("%q missing; masking must hide the value, not the variable:\n%s", kept, out)
+		}
+	}
+	if !strings.Contains(out, "JWT_SECRET=") {
+		t.Errorf("JWT_SECRET row missing entirely:\n%s", out)
+	}
+}
+
+// TestInfoWrapsTheCommand: the command is the field most worth reading in
+// full and, at 300-odd characters of `podman run`, the one truncation
+// destroys most completely.
+func TestInfoWrapsTheCommand(t *testing.T) {
+	const cmd = `exec podman run --rm --name mem-api --network host -v "$PWD:$PWD" -w "$PWD" docker.io/library/maven:3.9-eclipse-temurin-21 mvn -pl mem-device-api spring-boot:run -Dspring-boot.run.main-class=com.opswat.mem.api.DeviceApiApplication`
+	const innerW = 80
+	out := stripANSI(infoContent(proc.Snapshot{Name: "api", Cmd: cmd}, innerW))
+
+	var got string
+	for _, l := range strings.Split(out, "\n") {
+		if w := lipgloss.Width(l); w > innerW {
+			t.Errorf("line is %d cells, wider than the pane's %d: %q", w, innerW, l)
+		}
+		if strings.HasPrefix(l, "Command") || strings.HasPrefix(l, strings.Repeat(" ", infoRowWidth)) {
+			got += strings.TrimSpace(strings.TrimPrefix(l, "Command")) + " "
+		}
+	}
+	if strings.Join(strings.Fields(got), " ") != cmd {
+		t.Errorf("the command did not survive wrapping:\n want %q\n got  %q", cmd, strings.Join(strings.Fields(got), " "))
+	}
+}
+
+// TestInfoWrapCountsCells: a CJK character is three bytes and two cells, so
+// a wrap measured in bytes is not merely imprecise — it fills barely a third
+// of the column and turns a four-line command into twelve. Measuring cells
+// is what makes the column hold what it says it holds. (Byte counting never
+// overflows here, since bytes >= cells, so asserting "nothing is too wide"
+// alone would pass on the broken version.)
+func TestInfoWrapCountsCells(t *testing.T) {
+	cmd := strings.Repeat("中文参数 ", 40)
+	const innerW = 60
+	out := stripANSI(infoContent(proc.Snapshot{Name: "x", Cmd: cmd}, innerW))
+	var wrapped []string
+	for _, l := range strings.Split(out, "\n") {
+		if w := lipgloss.Width(l); w > innerW {
+			t.Fatalf("line is %d cells, wider than %d: %q", w, innerW, l)
+		}
+		// The Command block: its first line, then every continuation, which
+		// carries a blank label column.
+		if strings.HasPrefix(l, "Command") || strings.HasPrefix(l, strings.Repeat(" ", infoRowWidth)) {
+			wrapped = append(wrapped, l)
+		}
+	}
+	if len(wrapped) < 2 {
+		t.Fatalf("the command did not wrap at all:\n%s", out)
+	}
+	// Every line but the last must come close to filling the column; one
+	// token of slack covers the greedy break.
+	for _, l := range wrapped[:len(wrapped)-1] {
+		if w := lipgloss.Width(l); w < innerW-9 {
+			t.Errorf("wrapped line fills only %d of %d cells — measuring bytes, not cells: %q", w, innerW, l)
+		}
+	}
+}
+
+// TestInfoGroupsAreSeparatedOnlyWhenPresent: a process with nothing blocking
+// it must not show an empty gap where the blocked group would be.
+func TestInfoGroupsAreSeparatedOnlyWhenPresent(t *testing.T) {
+	plain := stripANSI(infoContent(proc.Snapshot{Name: "x", Cmd: "sleep 1"}, 100))
+	if strings.Contains(plain, "\n\n\n") {
+		t.Errorf("empty group left a double gap:\n%q", plain)
+	}
+	blocked := stripANSI(infoContent(proc.Snapshot{Name: "x", Cmd: "sleep 1", WaitingOn: "db", DependsOn: []string{"db"}}, 100))
+	if strings.Count(blocked, "\n\n") != 2 {
+		t.Errorf("want three groups separated by exactly one blank line each:\n%q", blocked)
 	}
 }

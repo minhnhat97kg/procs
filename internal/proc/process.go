@@ -674,6 +674,7 @@ func (p *Process) Snapshot() Snapshot {
 		WaitingOn: p.waitingOn,
 		RestartAt: p.restartAt,
 		Cwd:       p.cfg.Cwd,
+		LogFile:   p.cfg.LogFile,
 		Env:       env,
 		HasProbe:  p.cfg.Probe != nil,
 		Ready:     p.ready,

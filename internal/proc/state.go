@@ -124,7 +124,11 @@ type Snapshot struct {
 	RestartAt time.Time
 	Cmd       string
 	Cwd       string
-	Env       map[string]string // copy of the config's map; UI must not alias config state
+	// LogFile is where this process's output is also being appended, or ""
+	// when only the in-memory ring holds it. The TUI is the only place a
+	// user can find out; nothing else prints the resolved path.
+	LogFile string
+	Env     map[string]string // copy of the config's map; UI must not alias config state
 
 	// HasProbe is true when this process has a configured Probe at all — the
 	// UI needs this to distinguish "ready" from "no probe, so trivially

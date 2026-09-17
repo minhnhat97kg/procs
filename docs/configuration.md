@@ -418,6 +418,17 @@ A socket left behind by a daemon that crashed is detected (nothing accepts
 on it) and taken over by the next `procs up -d`. If the daemon dies while
 you are attached, the TUI exits with a message rather than hanging.
 
+## Secrets in the Info view
+
+`procs` shows a process's environment in the Info tab, and masks the value of
+any variable whose name looks like a secret — `*PASSWORD*`, `*SECRET*`,
+`*TOKEN*`, `*API_KEY*`, `*CREDENTIAL*`, `*AUTH*`, case-insensitively. The
+variable and its length still show (`MA_MASTER_PASSWORD=•••••••• (13 chars,
+hidden)`), because "is it set at all" is what that pane is usually asked;
+only the value is withheld. This is a display guard for a terminal that gets
+screen-shared and screenshotted — it is not a secrets manager, and the values
+are still in your `.env` and in the child's environment.
+
 ## Settings file (chart setting) {#chart-setting}
 
 Separate from `procs.yaml` (which describes *what to run*), `procs` reads one

@@ -82,7 +82,7 @@ func (m model) mainPanel(w, h int) string {
 	suffix, content := "", ""
 	switch m.mainView {
 	case viewInfo:
-		content = m.infoContentFor()
+		content = m.infoContentFor(w - 2)
 	case viewMetrics:
 		content = m.metricsContentFor(w-2, h-3)
 	default:
