@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -376,5 +377,50 @@ func TestOnlyDoesNotCascade(t *testing.T) {
 		if s.Name == "b" && s.State != proc.Running {
 			t.Fatalf("--only stop cascaded to b: %s", s.State)
 		}
+	}
+}
+
+// TestCoreCPURoundTrip: Backend gained a method, so the socket has to carry
+// it. A genuinely spinning process is used because per-core CPU is a rate —
+// the first call is empty by contract, so this polls the client until the
+// daemon has two readings to difference, then asserts the decomposition came
+// back over the wire intact.
+func TestCoreCPURoundTrip(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("per-core CPU is Linux-only")
+	}
+	_, c, _ := serveTest(t, []proc.Config{{Name: "burn", Cmd: "while :; do :; done"}})
+	if err := c.Start("burn"); err != nil {
+		t.Fatal(err)
+	}
+	waitState(t, c, "burn", proc.Running)
+
+	if got := c.CoreCPU("nope"); got != nil {
+		t.Fatalf("CoreCPU of an unknown process = %v, want nil", got)
+	}
+
+	deadline := time.Now().Add(20 * time.Second)
+	var cores []proc.CoreLoad
+	for time.Now().Before(deadline) && len(cores) == 0 {
+		cores = c.CoreCPU("burn")
+		// The loop is the synchronisation; this only keeps the poll from
+		// pinning a core alongside the fixture's own busy loop.
+		time.Sleep(20 * time.Millisecond)
+	}
+	if len(cores) == 0 {
+		t.Fatal("CoreCPU over the socket never reported a core for a spinning process")
+	}
+	var sum float64
+	for i, cl := range cores {
+		if cl.Core < 0 {
+			t.Errorf("core %d is negative: %v", i, cores)
+		}
+		if i > 0 && cores[i-1].Pct < cl.Pct {
+			t.Errorf("cores are not busiest-first over the wire: %v", cores)
+		}
+		sum += cl.Pct
+	}
+	if sum <= 1 {
+		t.Fatalf("per-core total %.2f%% for a busy loop: %v", sum, cores)
 	}
 }

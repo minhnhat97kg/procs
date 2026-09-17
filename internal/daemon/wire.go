@@ -54,6 +54,7 @@ const (
 	mList        = "List"
 	mLogs        = "Logs"
 	mHistory     = "History"
+	mCoreCPU     = "CoreCPU"
 	mStart       = "Start"
 	mStop        = "Stop"
 	mRestart     = "Restart"

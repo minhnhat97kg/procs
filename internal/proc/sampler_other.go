@@ -10,3 +10,11 @@ package proc
 func readProcSnapshot() (procSnapshot, error) {
 	return procSnapshot{}, nil
 }
+
+// readTaskStats is a no-op off Linux, for the same reason readProcSnapshot
+// is: there is no /proc/<pid>/task to read. Backend.CoreCPU then has no
+// threads to difference and reports no cores, which is what the Metrics
+// view renders as "no per-core data".
+func readTaskStats(pids []int) map[int]tidStat {
+	return nil
+}

@@ -193,3 +193,11 @@ func DependencyNames(deps []Dependency) []string {
 	}
 	return out
 }
+
+// CoreLoad is one CPU core's share of a process's CPU over the last
+// interval, from Backend.CoreCPU. Pct is in the same units as Snapshot.CPU
+// (100 = one saturated core), so a core is at most ~100.
+type CoreLoad struct {
+	Core int
+	Pct  float64
+}

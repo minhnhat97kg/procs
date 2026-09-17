@@ -355,9 +355,12 @@ func TestParseProcStat(t *testing.T) {
 	// Fields 3 (state) through 24 (rss), in order, for a made-up process
 	// with pgid 1200, utime 55, stime 20, rss 42 pages.
 	// Field 4 (ppid) is 1 here, so a parser that mis-indexes after the comm
-	// shows up as a wrong ppid as well as a wrong pgid.
+	// shows up as a wrong ppid as well as a wrong pgid. The line stops at
+	// field 24, well short of field 39 (processor), so core comes back -1 —
+	// the "unknown" value that keeps a short line usable for everything the
+	// per-tick pass needs. Field 39 has its own test (see corecpu_test.go).
 	const fields = "S 1 1200 1200 0 -1 4194304 10 0 0 0 55 20 0 0 20 0 1 0 999 4096 42"
-	want := procStat{ppid: 1, pgid: 1200, utime: 55, stime: 20, rssPages: 42}
+	want := procStat{ppid: 1, pgid: 1200, utime: 55, stime: 20, rssPages: 42, core: -1}
 
 	tests := []struct {
 		name string
@@ -487,7 +490,7 @@ func TestSumSubtreeTerminatesOnACycle(t *testing.T) {
 	}
 	done := make(chan groupStats, 1)
 	go func() {
-		got, _ := sumSubtree(children, byPid, 1)
+		got, _, _ := sumSubtree(children, byPid, 1)
 		done <- got
 	}()
 	select {
@@ -500,7 +503,7 @@ func TestSumSubtreeTerminatesOnACycle(t *testing.T) {
 		t.Fatal("sumSubtree did not terminate on a cyclic parent->children index")
 	}
 
-	if _, ok := sumSubtree(children, byPid, 99); ok {
+	if _, _, ok := sumSubtree(children, byPid, 99); ok {
 		t.Fatal("a root with no children reported ok; the caller must be able to fall back")
 	}
 }

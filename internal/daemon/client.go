@@ -155,6 +155,12 @@ func (c *Client) History(name string) []proc.Sample {
 	return out
 }
 
+func (c *Client) CoreCPU(name string) []proc.CoreLoad {
+	var out []proc.CoreLoad
+	_ = c.call(mCoreCPU, name, &out)
+	return out
+}
+
 func (c *Client) Start(name string) error       { return c.call(mStart, name, nil) }
 func (c *Client) Stop(name string) error        { return c.call(mStop, name, nil) }
 func (c *Client) Restart(name string) error     { return c.call(mRestart, name, nil) }

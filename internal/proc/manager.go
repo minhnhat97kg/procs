@@ -18,6 +18,12 @@ type Backend interface {
 	// oldest first, for the Metrics view; nil for an unknown process. Kept
 	// off Snapshot deliberately — see Sample's doc comment.
 	History(name string) []Sample
+	// CoreCPU decomposes the named process's current CPU across the cores
+	// its threads last ran on, busiest first, zero-CPU cores omitted; nil
+	// for an unknown or not-running process, and nil on the first call for
+	// a process (a rate needs two samples). Computed on demand for one
+	// process — see sampler.coreCPU.
+	CoreCPU(name string) []CoreLoad
 	Start(name string) error
 	Stop(name string) error
 	Restart(name string) error
@@ -58,6 +64,11 @@ type Manager struct {
 	// deterministically win a race against that call for one member. Nil in
 	// production.
 	testBeforeSetStart func(name string)
+
+	// sampler is the Manager-owned /proc scanner (see sampler.go), kept so
+	// CoreCPU can ask it for the pid set the last tick attributed to a
+	// process. Written once in New, never reassigned.
+	sampler *sampler
 }
 
 var _ Backend = (*Manager)(nil)
@@ -102,7 +113,8 @@ func New(cfgs []Config) (*Manager, error) {
 	// process by pgid (see sampler.go). Started here, stopped in Close via
 	// the same closed/waitWG pair every other Manager-owned goroutine uses.
 	m.waitWG.Add(1)
-	go newSampler(m).run()
+	m.sampler = newSampler(m)
+	go m.sampler.run()
 	return m, nil
 }
 
@@ -192,6 +204,16 @@ func (m *Manager) History(name string) []Sample {
 		return nil
 	}
 	return p.History()
+}
+
+// CoreCPU decomposes name's CPU across cores. See Backend.CoreCPU and
+// sampler.coreCPU; the sampler's lock is a leaf taken here with nothing
+// else held, so this cannot invert against m.mu.
+func (m *Manager) CoreCPU(name string) []CoreLoad {
+	if _, err := m.get(name); err != nil {
+		return nil
+	}
+	return m.sampler.coreCPU(name)
 }
 
 // Start brings name up along with every process it (transitively) depends on

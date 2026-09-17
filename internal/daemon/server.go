@@ -206,6 +206,8 @@ func (s *server) handle(req request) response {
 		val = s.m.Logs(req.Name)
 	case mHistory:
 		val = s.m.History(req.Name)
+	case mCoreCPU:
+		val = s.m.CoreCPU(req.Name)
 	case mStart:
 		err = s.m.Start(req.Name)
 	case mStop:

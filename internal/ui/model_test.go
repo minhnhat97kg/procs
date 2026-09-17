@@ -18,6 +18,7 @@ type fakeBackend struct {
 	procs     []proc.Snapshot
 	logs      map[string][]string
 	histories map[string][]proc.Sample
+	cores     map[string][]proc.CoreLoad
 	calls     []string
 	ch        chan proc.Event
 
@@ -25,7 +26,7 @@ type fakeBackend struct {
 }
 
 func newFake(names ...string) *fakeBackend {
-	f := &fakeBackend{logs: map[string][]string{}, histories: map[string][]proc.Sample{}, ch: make(chan proc.Event, 16)}
+	f := &fakeBackend{logs: map[string][]string{}, histories: map[string][]proc.Sample{}, cores: map[string][]proc.CoreLoad{}, ch: make(chan proc.Event, 16)}
 	for _, n := range names {
 		f.procs = append(f.procs, proc.Snapshot{Name: n, State: proc.Running})
 		f.logs[n] = []string{n + " line 1", n + " line 2"}
@@ -45,6 +46,9 @@ func (f *fakeBackend) Logs(n string) []string {
 }
 func (f *fakeBackend) History(n string) []proc.Sample {
 	return append([]proc.Sample(nil), f.histories[n]...)
+}
+func (f *fakeBackend) CoreCPU(n string) []proc.CoreLoad {
+	return append([]proc.CoreLoad(nil), f.cores[n]...)
 }
 func (f *fakeBackend) Start(n string) error { f.calls = append(f.calls, "start:"+n); return nil }
 func (f *fakeBackend) Stop(n string) error {
