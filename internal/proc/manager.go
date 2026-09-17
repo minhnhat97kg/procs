@@ -24,6 +24,9 @@ type Backend interface {
 	// a process (a rate needs two samples). Computed on demand for one
 	// process — see sampler.coreCPU.
 	CoreCPU(name string) []CoreLoad
+	// Host describes the machine the processes run on — the denominator for
+	// every "share of this box" figure the UI draws. See HostInfo.
+	Host() HostInfo
 	Start(name string) error
 	Stop(name string) error
 	Restart(name string) error

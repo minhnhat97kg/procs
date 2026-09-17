@@ -418,6 +418,15 @@ A socket left behind by a daemon that crashed is detected (nothing accepts
 on it) and taken over by the next `procs up -d`. If the daemon dies while
 you are attached, the TUI exits with a message rather than hanging.
 
+### The daemon's own log
+
+Separate from `log_location`, which is the *processes'* output: the daemon
+writes anything **procs itself** has to say — a panic, a Manager error, a
+shutdown it could not finish — next to its socket, as `<socket>.log`, 0600.
+`procs up -d` prints the path, and so does a start that times out. A daemon
+that shut down cleanly with nothing to report removes it again, so an
+existing file always means something happened.
+
 ## Secrets in the Info view
 
 `procs` shows a process's environment in the Info tab, and masks the value of

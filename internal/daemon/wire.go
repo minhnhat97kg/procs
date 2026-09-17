@@ -64,8 +64,38 @@ const (
 	mStartAll    = "StartAll"
 	mStopAll     = "StopAll"
 	mSubscribe   = "Subscribe"
+	mUnsubscribe = "Unsubscribe"
+	mHost        = "Host"
 	mDown        = "Down"
 )
+
+// EnsureDir creates the 0700 directory that holds a daemon's socket and its
+// log, refusing one this uid does not own. Exported because the parent of a
+// detached daemon has to open the log file before the child has run Listen —
+// doing it only in Listen made the very first `procs up -d` on a machine fail
+// to open a log in a directory that did not exist yet.
+func EnsureDir(sock string) error {
+	dir := filepath.Dir(sock)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	fi, err := os.Stat(dir)
+	if err != nil {
+		return err
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok || st.Uid != uint32(os.Getuid()) {
+		return fmt.Errorf("refusing to use %s: not owned by uid %d", dir, os.Getuid())
+	}
+	return os.Chmod(dir, 0o700)
+}
+
+// LogPath is the daemon's own log, beside its socket: the same name with a
+// .log suffix. Not the processes' output (that is log_location) — this is
+// procs itself, the one thing that had nowhere to speak once it detached.
+func LogPath(sock string) string {
+	return strings.TrimSuffix(sock, ".sock") + ".log"
+}
 
 // ErrRunning is Listen's answer to "a daemon already holds this socket".
 var ErrRunning = errors.New("daemon already running")
@@ -110,19 +140,7 @@ func SocketPath(configFile string) (string, error) {
 // socket ends up 0600 — whoever can connect to it can run arbitrary
 // commands.
 func Listen(path string) (net.Listener, error) {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, err
-	}
-	fi, err := os.Stat(dir)
-	if err != nil {
-		return nil, err
-	}
-	st, ok := fi.Sys().(*syscall.Stat_t)
-	if !ok || st.Uid != uint32(os.Getuid()) {
-		return nil, fmt.Errorf("refusing to use %s: not owned by uid %d", dir, os.Getuid())
-	}
-	if err := os.Chmod(dir, 0o700); err != nil {
+	if err := EnsureDir(path); err != nil {
 		return nil, err
 	}
 	if err := takeOver(path); err != nil {

@@ -2,7 +2,9 @@ package daemon
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -422,5 +424,109 @@ func TestCoreCPURoundTrip(t *testing.T) {
 	}
 	if sum <= 1 {
 		t.Fatalf("per-core total %.2f%% for a busy loop: %v", sum, cores)
+	}
+}
+
+// TestHostComesFromTheDaemon: `procs attach` can run on a different machine
+// from the daemon, so every "share of the box" figure has to be the
+// daemon's. A client that answered from its own runtime would scale charts
+// and size the per-core grid against the wrong machine.
+func TestHostComesFromTheDaemon(t *testing.T) {
+	_, c, _ := serveTest(t, []proc.Config{{Name: "a", Cmd: "sleep 60"}})
+	got := c.Host()
+	if got.Cores <= 0 {
+		t.Errorf("Host().Cores = %d, want a positive core count", got.Cores)
+	}
+	if runtime.GOOS == "linux" && got.MemTotal == 0 {
+		t.Error("Host().MemTotal = 0 on linux, want MemTotal from /proc/meminfo")
+	}
+}
+
+// TestUnsubscribeStopsServerPushes: dropping the last subscriber used to
+// leave the daemon serialising every event onto a connection nobody read
+// from, until that connection closed.
+//
+// Read on the raw wire on purpose. Through Client the channel goes quiet
+// either way — the client deletes its own subscriber — so a test at that
+// level passes whether or not the server ever hears about it, which is
+// exactly the bug.
+func TestUnsubscribeStopsServerPushes(t *testing.T) {
+	m, _, sock := serveTest(t, []proc.Config{{Name: "a", Cmd: "sleep 60"}})
+	conn, err := net.Dial("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	dec := json.NewDecoder(conn)
+
+	send := func(id int, method string) {
+		t.Helper()
+		if _, err := fmt.Fprintf(conn, "{\"id\":%d,\"method\":%q}\n", id, method); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// readUntil returns the first frame matching want, or fails on deadline.
+	readUntil := func(want func(map[string]any) bool, d time.Duration) map[string]any {
+		t.Helper()
+		_ = conn.SetReadDeadline(time.Now().Add(d))
+		for {
+			var f map[string]any
+			if err := dec.Decode(&f); err != nil {
+				t.Fatalf("read: %v", err)
+			}
+			if want(f) {
+				return f
+			}
+		}
+	}
+	isEvent := func(f map[string]any) bool { _, ok := f["event"]; return ok }
+	isReply := func(id float64) func(map[string]any) bool {
+		return func(f map[string]any) bool { return f["id"] == id && !isEvent(f) }
+	}
+
+	send(1, "Subscribe")
+	readUntil(isReply(1), 5*time.Second)
+	if err := m.Start("a"); err != nil {
+		t.Fatal(err)
+	}
+	readUntil(isEvent, 10*time.Second) // the subscription really works
+
+	send(2, "Unsubscribe")
+	readUntil(isReply(2), 5*time.Second)
+
+	// Anything already queued may still arrive, so make the Manager emit
+	// plenty and require that none of it reaches this connection.
+	if err := m.Stop("a"); err != nil {
+		t.Fatal(err)
+	}
+	send(3, "List")
+	f := readUntil(func(f map[string]any) bool { return isEvent(f) || isReply(3)(f) }, 10*time.Second)
+	if isEvent(f) {
+		t.Fatalf("event pushed after Unsubscribe: %+v", f)
+	}
+}
+
+// TestLogPathSitsBesideTheSocket: the daemon's own output has to land
+// somewhere a user can find from what `procs up -d` printed, and a daemon
+// per config means the path has to be per config too.
+func TestLogPathSitsBesideTheSocket(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	a, err := SocketPath(filepath.Join(t.TempDir(), "procs.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := SocketPath(filepath.Join(t.TempDir(), "procs.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	la, lb := LogPath(a), LogPath(b)
+	if la == lb {
+		t.Errorf("two configs share one log file: %s", la)
+	}
+	if filepath.Dir(la) != filepath.Dir(a) {
+		t.Errorf("log %s is not beside socket %s", la, a)
+	}
+	if strings.HasSuffix(la, ".sock") || !strings.HasSuffix(la, ".log") {
+		t.Errorf("log path %q should end in .log", la)
 	}
 }

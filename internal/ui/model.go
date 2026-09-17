@@ -119,6 +119,11 @@ func New(be proc.Backend, configPath string) model {
 // Run blocks until the user quits or ctx is cancelled. chart is the Metrics
 // view's chart renderer (config.ChartBraille or config.ChartBlocks).
 func Run(ctx context.Context, be proc.Backend, configPath, chart string) error {
+	// Both host scales come from the backend, not from this process: with
+	// `procs attach` the TUI can be on a different machine from the daemon
+	// that owns the processes. Set here rather than in New so a test
+	// constructing a model keeps whatever it stubbed.
+	useHostInfo(be.Host())
 	m := New(be, configPath)
 	m.chart = chart
 	defer m.unsub()
@@ -279,7 +284,10 @@ func (m model) listPaneHeight() int {
 	case m.maximize, m.w < minTwoColWidth:
 		return bodyH
 	default:
-		return bodyH - 4 // statusH, see View()
+		if !statusFits(bodyH) {
+			return bodyH // the Status panel is dropped, see View()
+		}
+		return bodyH - statusPanelH
 	}
 }
 

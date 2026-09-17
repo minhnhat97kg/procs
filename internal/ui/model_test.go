@@ -19,6 +19,7 @@ type fakeBackend struct {
 	logs      map[string][]string
 	histories map[string][]proc.Sample
 	cores     map[string][]proc.CoreLoad
+	host      proc.HostInfo
 	calls     []string
 	ch        chan proc.Event
 
@@ -50,6 +51,7 @@ func (f *fakeBackend) History(n string) []proc.Sample {
 func (f *fakeBackend) CoreCPU(n string) []proc.CoreLoad {
 	return append([]proc.CoreLoad(nil), f.cores[n]...)
 }
+func (f *fakeBackend) Host() proc.HostInfo  { return f.host }
 func (f *fakeBackend) Start(n string) error { f.calls = append(f.calls, "start:"+n); return nil }
 func (f *fakeBackend) Stop(n string) error {
 	if f.stopSleep > 0 {

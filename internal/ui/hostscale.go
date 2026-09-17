@@ -1,11 +1,9 @@
 package ui
 
 import (
-	"os"
 	"runtime"
-	"strconv"
-	"strings"
-	"sync"
+
+	"github.com/nhathuynh/procs/internal/proc"
 )
 
 // The Metrics charts are scaled against the whole machine — every core and
@@ -21,36 +19,34 @@ import (
 // number is never lost — only the chart trades resolution for meaning.
 
 // hostCPUPercent is 100% per core: what a process would report in /proc if
-// it saturated every core. Not a probe — Go already knows.
+// it saturated every core.
+//
+// It is a package var so the model can point it at the *backend's* host —
+// `procs attach` can run on a different machine from the daemon, and a chart
+// scaled to the viewer's 8 cores while the work runs on the daemon's 22 is a
+// different claim, not a rounding error. The default is this machine, which
+// is right for the in-process case and is what tests get.
 var hostCPUPercent = func() float64 { return float64(runtime.NumCPU()) * 100 }
 
-// hostMemBytes is MemTotal from /proc/meminfo, read once. Returns 0 when it
-// cannot be read (non-Linux, or a stripped /proc), which is the signal to
-// fall back to peak scaling rather than divide by nothing.
-var hostMemBytes = sync.OnceValue(func() float64 {
-	data, err := os.ReadFile("/proc/meminfo")
-	if err != nil {
-		return 0
+// hostMemBytes is the machine's total RAM, 0 when it cannot be read — the
+// signal to fall back to peak scaling rather than divide by nothing. Same
+// backend-provided story as hostCPUPercent; reading /proc/meminfo lives in
+// internal/proc, which is the package that already owns /proc.
+// The default is 0 — "unknown", so charts fall back to peak scaling — and
+// not a read of this machine's /proc/meminfo: Run sets both from the
+// backend before the first frame, and a local default would be silently
+// wrong the one time it got used, in daemon mode against another machine.
+var hostMemBytes = func() float64 { return 0 }
+
+// useHostInfo points both scales at the machine the backend is sampling. A
+// zero Cores means the backend could not say (an old daemon, a non-Linux
+// host), and the defaults above stand.
+func useHostInfo(h proc.HostInfo) {
+	if h.Cores > 0 {
+		hostCPUPercent = func() float64 { return float64(h.Cores) * 100 }
 	}
-	for _, line := range strings.Split(string(data), "\n") {
-		rest, ok := strings.CutPrefix(line, "MemTotal:")
-		if !ok {
-			continue
-		}
-		// "MemTotal:       32908500 kB" — the unit is always kB here, but
-		// require it rather than assume it.
-		f := strings.Fields(rest)
-		if len(f) != 2 || f[1] != "kB" {
-			return 0
-		}
-		kb, err := strconv.ParseUint(f[0], 10, 64)
-		if err != nil {
-			return 0
-		}
-		return float64(kb * 1024)
-	}
-	return 0
-})
+	hostMemBytes = func() float64 { return float64(h.MemTotal) }
+}
 
 // chartScale picks a chart's full-scale value: the host's capacity, except
 // where the series has already exceeded it, in which case the peak wins so

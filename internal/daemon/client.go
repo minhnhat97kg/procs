@@ -195,6 +195,26 @@ func (c *Client) Subscribe() (<-chan proc.Event, func()) {
 	return ch, func() {
 		c.mu.Lock()
 		delete(c.subs, id)
+		last := len(c.subs) == 0 && c.subOn
+		if last {
+			c.subOn = false
+		}
 		c.mu.Unlock()
+		// Told after the lock is released: call() waits on the wire, and
+		// holding c.mu across it would block every other method. A failure
+		// here is not worth reporting — the daemon stops pushing when the
+		// connection closes anyway, so the worst case is what we had before.
+		if last {
+			_ = c.call(mUnsubscribe, "", nil)
+		}
 	}
+}
+
+// Host reports the daemon's machine, not this one: `procs attach` can run
+// somewhere else entirely, and every "share of the box" figure is drawn
+// against whoever is actually running the processes.
+func (c *Client) Host() proc.HostInfo {
+	var h proc.HostInfo
+	_ = c.call(mHost, "", &h)
+	return h
 }

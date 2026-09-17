@@ -305,6 +305,12 @@ func cmdServe(e envOpts, names []string) int {
 	}
 	ctx, cancel := signalContext()
 	defer cancel()
+	// A daemon that had nothing to say leaves no log behind. Unlinking runs
+	// last (deferred first), after StopAll has had its chance to complain,
+	// and only when the file is still empty — a log with content is the
+	// whole point and is never removed. Unlinking a file this process still
+	// holds open is fine; nothing writes after this.
+	defer removeIfEmpty(daemon.LogPath(sock))
 	defer func() {
 		stopCtx, c := context.WithTimeout(context.Background(), 30*time.Second)
 		defer c()
@@ -319,6 +325,15 @@ func cmdServe(e envOpts, names []string) int {
 	return 0
 }
 
+// removeIfEmpty unlinks path when it exists and is zero bytes. Any error is
+// ignored: this is tidying, and a daemon must not fail to shut down because
+// its own log could not be cleaned up.
+func removeIfEmpty(path string) {
+	if fi, err := os.Stat(path); err == nil && fi.Size() == 0 {
+		_ = os.Remove(path)
+	}
+}
+
 // daemonStartTimeout bounds the wait for the re-exec'd daemon's socket to
 // accept a connection. Returning before that would make every scripted
 // `procs up -d && procs start x` racy.
@@ -328,8 +343,9 @@ const daemonStartTimeout = 10 * time.Second
 // (so the terminal that launched it can close, and its process group is not
 // the launching shell's), then waits for the socket to actually accept.
 func startDaemon(e envOpts, names []string, sock string) int {
-	// Validate the config here, in the foreground: the daemon's stderr goes
-	// to /dev/null, so a config error there would only show up as a timeout.
+	// Validate the config here, in the foreground: the daemon's own output
+	// goes to a log file it has not opened yet, so a config error there
+	// would only show up as a timeout.
 	m, err := loadManager(e)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -358,7 +374,24 @@ func startDaemon(e envOpts, names []string, sock string) int {
 		return 1
 	}
 	defer null.Close()
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = null, null, null
+	// The daemon's own stdout/stderr go to a file, not /dev/null. Anything
+	// procs itself has to say after it detaches — a panic, a Manager error,
+	// a shutdown it could not complete — had nowhere to go, so a daemon that
+	// died left no trace anywhere for the user to read.
+	logPath := daemon.LogPath(sock)
+	// The directory is the daemon's, but it is opened here first — the child
+	// has not run Listen yet.
+	if err := daemon.EnsureDir(sock); err != nil {
+		fmt.Fprintf(os.Stderr, "procs: %v\n", err)
+		return 1
+	}
+	dlog, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "procs: cannot open %s: %v\n", logPath, err)
+		return 1
+	}
+	defer dlog.Close()
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = null, dlog, dlog
 	if err := cmd.Start(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
@@ -369,12 +402,13 @@ func startDaemon(e envOpts, names []string, sock string) int {
 	for time.Now().Before(deadline) {
 		if c, err := daemon.Dial(sock); err == nil {
 			c.Close()
-			fmt.Printf("procs: daemon running for %s\n  socket: %s\n  attach: procs attach\n", e.file, sock)
+			fmt.Printf("procs: daemon running for %s\n  socket: %s\n  log:    %s\n  attach: procs attach\n", e.file, sock, logPath)
 			return 0
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	fmt.Fprintf(os.Stderr, "procs: daemon did not start within %s (no socket at %s)\n", daemonStartTimeout, sock)
+	fmt.Fprintf(os.Stderr, "procs: daemon did not start within %s (no socket at %s)\n  its output, if any, is in %s\n",
+		daemonStartTimeout, sock, logPath)
 	return 1
 }
 

@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/nhathuynh/procs/internal/proc"
 )
@@ -43,6 +44,59 @@ func TestRowIconReflectsProbeReadiness(t *testing.T) {
 		full := c.snap.State.String()
 		if got := rowIcon(c.snap, full); got != c.want {
 			t.Errorf("%s: rowIcon = %q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
+// TestViewNeverExceedsTheTerminal: every panel delegates its height to
+// frame(), which refuses to render shorter than minFrameH — so below h=8 the
+// panels together came to 8 rows whatever was asked of them, and bubbletea
+// wrote up to five rows more than the terminal had. A pane that small can
+// only show a fragment; writing past its bottom edge corrupts the screen
+// around it.
+func TestViewNeverExceedsTheTerminal(t *testing.T) {
+	for _, v := range []paneView{viewLogs, viewInfo, viewMetrics} {
+		for h := 1; h <= 14; h++ {
+			for _, w := range []int{40, 120, 210} {
+				m, _ := newModel("api", "db")
+				m2, _ := m.Update(tea.WindowSizeMsg{Width: w, Height: h})
+				m = m2.(model)
+				m.mainView = v
+				if got := lipgloss.Height(m.View()); got != h {
+					t.Errorf("view=%d %dx%d: View() is %d rows, want exactly %d", v, w, h, got, h)
+				}
+			}
+		}
+	}
+}
+
+// TestShortPaneDropsStatusForTheList: when the body cannot hold both, the
+// Status panel goes — two summary lines over a list clipped to nothing says
+// less than the list does. listPaneHeight has to agree, or the scroll offset
+// that keeps the cursor visible is computed against a pane that isn't there.
+func TestShortPaneDropsStatusForTheList(t *testing.T) {
+	names := []string{"api", "db", "cache", "web"}
+	for h := 5; h <= 12; h++ {
+		m, _ := newModel(names...)
+		m2, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: h})
+		m = m2.(model)
+		// The consequence, not the predicate: whatever the pane height, the
+		// process list has to show a process. Only the LEFT column counts —
+		// the right-hand panel carries the selected name in its frame title,
+		// so searching the whole screen would find "api" either way.
+		out := stripANSI(m.View())
+		lw := listWidth(120)
+		var left string
+		for _, l := range strings.Split(out, "\n") {
+			head, _ := splitCells(l, lw)
+			left += head + "\n"
+		}
+		if !strings.Contains(left, "api") {
+			t.Errorf("h=%d: no process row in the list column:\n%s", h, out)
+		}
+		bodyH := h - 1
+		if got, want := m.listPaneHeight(), bodyH; !statusFits(bodyH) && got != want {
+			t.Errorf("h=%d: listPaneHeight is %d, want the whole body %d once status is dropped", h, got, want)
 		}
 	}
 }

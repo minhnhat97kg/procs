@@ -146,6 +146,7 @@ func (s *server) serveConn(nc net.Conn) {
 	}()
 
 	var unsub func()
+	var subStop chan struct{}
 	var handlers sync.WaitGroup
 	dec := json.NewDecoder(bufio.NewReader(nc))
 	for {
@@ -157,6 +158,8 @@ func (s *server) serveConn(nc net.Conn) {
 			if unsub == nil {
 				ch, off := s.m.Subscribe()
 				unsub = off
+				subStop = make(chan struct{})
+				stop := subStop
 				handlers.Add(1)
 				go func() {
 					defer handlers.Done()
@@ -164,11 +167,26 @@ func (s *server) serveConn(nc net.Conn) {
 						select {
 						case e := <-ch:
 							c.push(e)
+						case <-stop:
+							return
 						case <-c.done:
 							return
 						}
 					}
 				}()
+			}
+			c.reply(response{ID: req.ID}, nil)
+			continue
+		}
+		// A client whose last subscriber went away says so, and the pump and
+		// the Manager-side subscription both go with it. Without this the
+		// daemon kept serialising every event onto a connection nobody was
+		// reading from until that connection closed.
+		if req.Method == mUnsubscribe {
+			if unsub != nil {
+				close(subStop)
+				unsub()
+				unsub, subStop = nil, nil
 			}
 			c.reply(response{ID: req.ID}, nil)
 			continue
@@ -208,6 +226,8 @@ func (s *server) handle(req request) response {
 		val = s.m.History(req.Name)
 	case mCoreCPU:
 		val = s.m.CoreCPU(req.Name)
+	case mHost:
+		val = s.m.Host()
 	case mStart:
 		err = s.m.Start(req.Name)
 	case mStop:

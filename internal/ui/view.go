@@ -27,6 +27,16 @@ func stripANSI(s string) string { return ansiSGR.ReplaceAllString(s, "") }
 // 60 = 28 (list floor) + a usable log pane.
 const minTwoColWidth = 60
 
+// minFrameH is the least a frame() can render: two border rows plus one
+// content row. Below that it clamps rather than shrinking, which is why
+// every height budget has to be checked against it before being handed out.
+const minFrameH = 3
+
+// statusPanelH is the Status panel's height: two content lines plus its
+// border. It is the first thing dropped when the pane cannot hold both it
+// and a list — a Status panel over a clipped list says less than a list.
+const statusPanelH = 4
+
 func (m model) View() string {
 	if m.w == 0 || m.h == 0 {
 		return ""
@@ -56,14 +66,35 @@ func (m model) View() string {
 		}
 	default:
 		lw := listWidth(m.w)
-		statusH := 4 // 2 lines + border
-		left := lipgloss.JoinVertical(lipgloss.Left,
-			m.statusPanel(lw, statusH),
-			m.listPanel(lw, bodyH-statusH),
-		)
+		left := m.listPanel(lw, bodyH)
+		if statusFits(bodyH) {
+			left = lipgloss.JoinVertical(lipgloss.Left,
+				m.statusPanel(lw, statusPanelH),
+				m.listPanel(lw, bodyH-statusPanelH),
+			)
+		}
 		body = lipgloss.JoinHorizontal(lipgloss.Top, left, m.mainPanel(m.w-lw, bodyH))
 	}
-	return lipgloss.JoinVertical(lipgloss.Left, body, footer)
+	// Clamp, unconditionally and in one place. Every branch above delegates
+	// its height to frame(), which refuses to render shorter than minFrameH
+	// — so at m.h below 8 the panels together were 8 rows tall whatever was
+	// asked of them, and bubbletea wrote five rows more than the terminal
+	// had. A pane that small can only show a fragment; writing past its
+	// bottom edge corrupts the screen around it.
+	return clampHeight(lipgloss.JoinVertical(lipgloss.Left, body, footer), m.h)
+}
+
+// statusFits reports whether a body of bodyH rows can hold the Status panel
+// and still leave the list a renderable frame.
+func statusFits(bodyH int) bool { return bodyH-statusPanelH >= minFrameH }
+
+// clampHeight truncates s to at most n lines.
+func clampHeight(s string, n int) string {
+	lines := strings.Split(s, "\n")
+	if len(lines) <= n {
+		return s
+	}
+	return strings.Join(lines[:max(0, n)], "\n")
 }
 
 // mainPanel renders whichever view the main panel currently holds (see
