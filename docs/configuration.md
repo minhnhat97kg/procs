@@ -350,7 +350,8 @@ process (the per-container monitor podman leaves running) and the container
 name in its argv, and looks for `--name X` (or `--name=X`) in the configured
 `cmd` — but only when that `cmd` is itself a `podman run`. When the two
 match, CPU and RSS are the sum over that container's process tree instead of
-the process group.
+the process group — and so is the Metrics view's per-core breakdown, which
+reads the threads of that same set of pids.
 
 What this means in practice:
 

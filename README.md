@@ -48,6 +48,30 @@ all of RAM — so a chart's height means "share of this box" and two processes
 can be compared at a glance. `z` swaps to the selected process's own peak,
 which is what you want to watch a JVM's heap creep rather than its share.
 
+Above the CPU chart, that one aggregate number is broken down per core, for
+the selected process only:
+
+```
+CPU                                   cur 385%   ▕██░░░░░░░░░░▏  2200%
+3.9 of 22 cores
+ core  3 ▕██████████▏  96%
+ core  7 ▕█████████░▏  88%
+ core 12 ▕█████████░▏  94%
+ core 18 ▕███████░░░▏  72%
+ (18 other cores: 0%)
+```
+
+385% tells you it is using about four cores' worth; this tells you which
+four, and how evenly. Cores at zero collapse into one line rather than
+printing eighteen empty bars, and the list is busiest first. In a short pane
+the block shrinks to a compact `3:96% 7:88% …` segment on the CPU header
+line itself, and in a short *and* narrow one it is the first thing to go.
+
+It is read on demand, from the selected process's threads only, and it is
+approximate in one specific way — see
+[docs/architecture.md](docs/architecture.md) ("where a thread last ran").
+Linux only; elsewhere the block simply does not appear.
+
 ## Try it
 
 ```bash

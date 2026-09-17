@@ -17,6 +17,7 @@ type Backend interface {
 	List() []Snapshot
 	Logs(name string) []string
 	History(name string) []Sample
+	CoreCPU(name string) []CoreLoad
 	Start(name string) error
 	Stop(name string) error
 	Restart(name string) error
@@ -143,6 +144,47 @@ their own end. This is Linux-only: `sampler_linux.go` does the `/proc` read (`//
 linux`), and `sampler_other.go` (`//go:build !linux`) is a no-op that leaves
 CPU/RSS at 0 on every other platform.
 
+### Per-core CPU, and where a thread last ran
+
+`Backend.CoreCPU(name)` decomposes one process's CPU across the cores its
+threads ran on, for the Metrics view's per-core block. It is **on demand**,
+plumbed exactly like `History`: computed for the *selected* process only,
+only while that view is visible. The per-tick pass above already costs ~32ms
+for 764 pids and must not grow, so nothing per-thread happens there.
+
+Which pids belong to the process is not re-derived: the tick that already
+visits every pid also records the pid set it attributed — the pgid group, or
+the conmon subtree for a containerised command — and `CoreCPU` reads every
+`/proc/<pid>/task/<tid>/stat` in that set. Measured: ~2.2ms for a
+206-thread process, ~0.3ms for a 30-thread one, per call. Container threads
+are visible in the host `/proc` like anything else, so this works for the
+containerised case too.
+
+**The approximation.** Field 39 of a task's `stat` is `processor`: the core
+that thread **last ran on**, not where it spent its jiffies. A thread that
+migrated between two readings has its whole delta attributed to its current
+core, so over a short interval on a busy box the picture smears. It is still
+far more informative than one aggregate number, and there is no cheaper
+source: per-core-per-task accounting needs schedstat, or cgroup v2 per-cpu
+`cpu.stat`, which rootless podman does not expose per container. The
+decomposition does conserve total CPU — the per-core percentages sum to the
+aggregate `Snapshot.CPU` for the same interval, which is the property the
+tests pin.
+
+Jiffies are cumulative, so a percentage needs two readings. The previous
+per-thread reading is kept on the sampler, keyed by process name, with its
+timestamp; the first call for a name records and returns nothing rather than
+reporting a since-thread-start average, and a process that stops has its
+reading dropped so a restart is never differenced against its predecessor's
+threads. That state sits behind a mutex on the sampler which is a **leaf**:
+nothing taken under it takes another lock, opens a channel or calls back
+into `Manager`, and no holder ever acquires it while holding `Manager.mu` or
+a `Process.mu`. It is held across the `/proc` reads, which at worst makes one
+sampling tick wait ~2ms.
+
+Linux-only in the same way as the rest: `sampler_other.go` reads no threads,
+so `CoreCPU` reports no cores and the UI block simply does not appear.
+
 ## The daemon {#the-daemon}
 
 `procs up -d` runs the same stack with nobody watching it, and `procs attach`
@@ -173,7 +215,7 @@ Newline-delimited JSON, both directions, over one connection:
 client -> server   {"id":7,"method":"Start","name":"api"}
 server -> client   {"id":7}                                 // ok, no value
 server -> client   {"id":7,"err":"unknown process: api"}     // failed
-server -> client   {"id":7,"result":[{"Name":"api",...}]}    // List/Logs/History
+server -> client   {"id":7,"result":[{"Name":"api",...}]}    // List/Logs/History/CoreCPU
 server -> client   {"id":0,"event":{"Kind":1,"Name":"api","Line":"..."}}
 ```
 
