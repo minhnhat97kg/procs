@@ -48,6 +48,11 @@ all of RAM — so a chart's height means "share of this box" and two processes
 can be compared at a glance. `z` swaps to the selected process's own peak,
 which is what you want to watch a JVM's heap creep rather than its share.
 
+The CPU number is also broken down across the cores the process's threads
+actually ran on. On a pane at least 100 columns wide the bars sit in a column
+down the right and cost no rows; shorter and narrower panes fall back to a
+compact `3:96% 7:88%` segment in the CPU header.
+
 Above the CPU chart, that one aggregate number is broken down per core, for
 the selected process only:
 

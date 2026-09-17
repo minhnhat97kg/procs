@@ -19,14 +19,17 @@ import (
 //	full     a bar per busy core, one "N of M cores" line above them and one
 //	         collapse line below ("(17 other cores: 0%)") instead of 17 empty
 //	         bars. Needs coreBlockMinHeight rows of pane.
+//	side     the same bars in a column down the right-hand side, with the
+//	         charts narrowed to make room. Costs no rows, so it is preferred
+//	         whenever the pane is wide enough — which is the common case: a
+//	         terminal split horizontally is short and wide, and a 210x9 pane
+//	         has no rows to spare but 26 columns it will never miss.
 //	inline   one compact "3:96% 7:88% …" segment tucked into the horizontal
 //	         gap the CPU header already has between its label and its gauge.
-//	         Costs no rows at all, which is what makes the feature visible in
-//	         a 210x9 pane where the charts cannot spare one.
+//	         Costs no rows either, and fits where even a column will not.
 //
-// Below both — a short AND narrow pane — nothing is drawn, and the Metrics
-// layout is byte-identical to what it was before this existed. That is the
-// order of degradation: full block first to go, then the inline segment.
+// Below all three — a short AND narrow pane — nothing is drawn, and the
+// Metrics layout is byte-identical to what it was before this existed.
 
 // coreBlockMinHeight is the pane height (in content rows) below which the
 // per-core bars are not drawn at all. The block is capped at innerH-6 rows
@@ -34,6 +37,15 @@ import (
 // theirs) and three rows is the least that says anything — a total line, one
 // bar and the collapse line — so 9 is the first height that can hold it.
 const coreBlockMinHeight = 9
+
+// coreColWidth is the side column's width in cells: exactly one rendered
+// bar line, " core NN ▕············▏ 100%". coreSideMinWidth is the pane
+// width below which taking that column would squeeze the charts more than
+// the bars are worth.
+const (
+	coreColWidth     = 26
+	coreSideMinWidth = 100
+)
 
 // coreBarWidth is the width, in cells, of one core's gauge including its
 // ▕▏ brackets. Narrower than the header's meterWidth: these are per-core, so
@@ -137,4 +149,25 @@ func hostCores() int {
 // right-hand "cur …" group, minus the separators.
 func coreInlineBudget(headerRight string, innerW int) int {
 	return innerW - lipgloss.Width("CPU") - lipgloss.Width(headerRight) - 4
+}
+
+// coreSideColumn renders the bars for the right-hand column: the same block,
+// sized to the column rather than the pane. rows is the full pane height,
+// since the column costs no rows to anything else.
+func coreSideColumn(cores []proc.CoreLoad, totalCores, rows int) []string {
+	return coreBlock(cores, totalCores, coreColWidth, min(rows, len(cores)+2))
+}
+
+// joinSideColumn pastes col down the right of body, one line each, padding
+// whichever runs out first. body's lines are already exactly bodyW cells.
+func joinSideColumn(body []string, col []string, bodyW int) []string {
+	out := make([]string, len(body))
+	for i, l := range body {
+		right := ""
+		if i < len(col) {
+			right = col[i]
+		}
+		out[i] = padCells(l, bodyW) + " " + padCells(right, coreColWidth)
+	}
+	return out
 }

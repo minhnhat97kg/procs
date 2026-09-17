@@ -102,20 +102,30 @@ func metricsContent(sel proc.Snapshot, hist []proc.Sample, cores []proc.CoreLoad
 	// metricsMinRows charts have theirs, which is what keeps the total at
 	// or under innerH at every height (see the arithmetic below: with
 	// avail >= 6 the body is always exactly avail + len(coreRows) lines).
+	// A side column is preferred over stealing rows: a pane split
+	// horizontally is short and wide, which is exactly the shape that can
+	// spare columns and not rows.
+	var side []string
+	bodyW := innerW
+	if innerW >= coreSideMinWidth {
+		if side = coreSideColumn(cores, hostCores(), innerH); len(side) > 0 {
+			bodyW = innerW - coreColWidth - 1
+		}
+	}
 	var coreRows []string
-	if innerH >= coreBlockMinHeight {
-		coreRows = coreBlock(cores, hostCores(), innerW, innerH-6)
+	if len(side) == 0 && innerH >= coreBlockMinHeight {
+		coreRows = coreBlock(cores, hostCores(), bodyW, innerH-6)
 	}
 	inline := ""
-	if len(coreRows) == 0 {
+	if len(side) == 0 && len(coreRows) == 0 {
 		inline = coreInline(cores, hostCores(),
-			coreInlineBudget(metricHeaderRight(sel.CPU, cpuScale, formatCPUCompactTrim), innerW))
+			coreInlineBudget(metricHeaderRight(sel.CPU, cpuScale, formatCPUCompactTrim), bodyW))
 	}
-	cpuHeader := metricHeader("CPU", inline, sel.CPU, cpuScale, formatCPUCompactTrim, innerW)
-	rssHeader := metricHeader("MEM", "", float64(sel.RSS), rssScale, formatMBCompactTrim, innerW)
+	cpuHeader := metricHeader("CPU", inline, sel.CPU, cpuScale, formatCPUCompactTrim, bodyW)
+	rssHeader := metricHeader("MEM", "", float64(sel.RSS), rssScale, formatMBCompactTrim, bodyW)
 
 	if innerH < 2*metricsMinRows {
-		return cpuHeader + "\n" + rssHeader
+		return strings.Join(withSide([]string{cpuHeader, rssHeader}, side, bodyW), "\n")
 	}
 
 	avail := innerH - len(coreRows)
@@ -125,19 +135,27 @@ func metricsContent(sel proc.Snapshot, hist []proc.Sample, cores []proc.CoreLoad
 		rows = metricsMinRows + (avail-(2*metricsMinRows+3))/2
 	}
 
-	cpuLines := chartLines(cpuVals, cpuScale, innerW, rows, mode, true, formatCPUCompactTrim)
-	rssLines := chartLines(rssVals, rssScale, innerW, rows, mode, showExtras, formatMBCompactTrim)
+	cpuLines := chartLines(cpuVals, cpuScale, bodyW, rows, mode, true, formatCPUCompactTrim)
+	rssLines := chartLines(rssVals, rssScale, bodyW, rows, mode, showExtras, formatMBCompactTrim)
 
 	lines := make([]string, 0, 3+2*rows+len(coreRows))
 	lines = append(lines, cpuHeader)
 	lines = append(lines, coreRows...)
 	lines = append(lines, cpuLines...)
 	if showExtras {
-		lines = append(lines, timelineLine(len(hist), innerW, chartGutter(cpuScale, formatCPUCompactTrim, true)))
+		lines = append(lines, timelineLine(len(hist), bodyW, chartGutter(cpuScale, formatCPUCompactTrim, true)))
 	}
 	lines = append(lines, rssHeader)
 	lines = append(lines, rssLines...)
-	return strings.Join(lines, "\n")
+	return strings.Join(withSide(lines, side, bodyW), "\n")
+}
+
+// withSide pastes the per-core column on, when there is one.
+func withSide(lines, side []string, bodyW int) []string {
+	if len(side) == 0 {
+		return lines
+	}
+	return joinSideColumn(lines, side, bodyW)
 }
 
 // metricHeaderRight is the header's right-hand group: "cur <value>", the

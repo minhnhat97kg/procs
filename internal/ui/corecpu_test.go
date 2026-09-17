@@ -237,3 +237,59 @@ func TestCoreCPUIsAskedForOnlyByTheMetricsView(t *testing.T) {
 		t.Fatalf("the Metrics view did not fetch per-core data: %v", m.cores)
 	}
 }
+
+// TestSideColumnCostsNoRows: the user's pane is 210x9 — wide enough for the
+// bars, far too short to give them rows. The column has to come out of the
+// width, so the body must be exactly as many lines as it was with no
+// per-core data at all.
+func TestSideColumnCostsNoRows(t *testing.T) {
+	old := hostCPUPercent
+	hostCPUPercent = func() float64 { return 2200 }
+	t.Cleanup(func() { hostCPUPercent = old })
+
+	hist := make([]proc.Sample, 60)
+	for i := range hist {
+		hist[i] = proc.Sample{CPU: 385, RSS: 2648 << 20}
+	}
+	cores := []proc.CoreLoad{{Core: 3, Pct: 96}, {Core: 7, Pct: 88}, {Core: 12, Pct: 94}}
+	sel := proc.Snapshot{Name: "s", CPU: 385, RSS: 2648 << 20}
+
+	for _, h := range []int{5, 6, 9, 14, 20} {
+		with := metricsContent(sel, hist, cores, 210, h, "braille", false)
+		without := metricsContent(sel, hist, nil, 210, h, "braille", false)
+		if a, b := len(strings.Split(with, "\n")), len(strings.Split(without, "\n")); a != b {
+			t.Errorf("h=%d: %d lines with per-core, %d without — the column stole rows", h, a, b)
+		}
+		if !strings.Contains(stripANSI(with), "core  3") {
+			t.Errorf("h=%d: no core bars at 210 columns:\n%s", h, stripANSI(with))
+		}
+	}
+}
+
+// TestSideColumnKeepsEveryLineExactlyInnerW: the column is pasted on the
+// right, so it is the charts that narrow — never the panel. A line one cell
+// too wide is what makes frame() clip, which is how this pane has broken
+// before.
+func TestSideColumnKeepsEveryLineExactlyInnerW(t *testing.T) {
+	old := hostCPUPercent
+	hostCPUPercent = func() float64 { return 2200 }
+	t.Cleanup(func() { hostCPUPercent = old })
+
+	hist := make([]proc.Sample, 60)
+	for i := range hist {
+		hist[i] = proc.Sample{CPU: 385, RSS: 2648 << 20}
+	}
+	cores := []proc.CoreLoad{{Core: 3, Pct: 96}, {Core: 21, Pct: 88}}
+	// A CJK name is not in the body, but the core numbers vary in width and
+	// padCells measures cells — check several widths and heights.
+	for _, w := range []int{100, 120, 210} {
+		for _, h := range []int{5, 9, 20} {
+			out := metricsContent(proc.Snapshot{Name: "中文名", CPU: 385, RSS: 2648 << 20}, hist, cores, w, h, "braille", false)
+			for i, l := range strings.Split(out, "\n") {
+				if got := lipgloss.Width(stripANSI(l)); got != w {
+					t.Fatalf("w=%d h=%d line %d is %d cells: %q", w, h, i, got, stripANSI(l))
+				}
+			}
+		}
+	}
+}
