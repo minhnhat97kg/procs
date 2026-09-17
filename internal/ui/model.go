@@ -79,6 +79,12 @@ type model struct {
 	// more backend call per refresh, not worth paying for every tick when
 	// nobody is looking at it).
 	history []proc.Sample
+	// cores is the current selection's per-core CPU breakdown, refreshed on
+	// the same terms as history: one more backend call, only while the
+	// Metrics view is visible, for the selected process only. On the
+	// Manager side that is a read of one process's threads (see
+	// sampler.coreCPU), which is why it must not be asked for per tick.
+	cores []proc.CoreLoad
 
 	filter    textinput.Model
 	filtering bool
@@ -214,8 +220,9 @@ func (m *model) refresh() {
 	if m.mainView == viewMetrics {
 		if sel, ok := m.selected(); ok {
 			m.history = m.be.History(sel.Name)
+			m.cores = m.be.CoreCPU(sel.Name)
 		} else {
-			m.history = nil
+			m.history, m.cores = nil, nil
 		}
 	}
 	if m.search.Value() != "" {

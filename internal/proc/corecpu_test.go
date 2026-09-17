@@ -194,7 +194,11 @@ func TestCoreCPUSeesARealProcessesThreads(t *testing.T) {
 	skipIfNotLinux(t)
 	m := newSamplerTestManager(t, []Config{{
 		Name: "burn",
-		Cmd:  "echo spinning; while :; do :; done",
+		// nice'd: the fixture has to consume real CPU for this to mean
+		// anything, but it must not outbid the rest of the suite for the
+		// scheduler — `go test ./...` runs packages in parallel, and the
+		// log-file burst test next door is timing-sensitive.
+		Cmd: "echo spinning; nice -n 19 sh -c 'while :; do :; done'",
 	}})
 	if err := m.Start("burn"); err != nil {
 		t.Fatal(err)

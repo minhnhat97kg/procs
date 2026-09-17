@@ -389,7 +389,7 @@ func TestCoreCPURoundTrip(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("per-core CPU is Linux-only")
 	}
-	_, c, _ := serveTest(t, []proc.Config{{Name: "burn", Cmd: "while :; do :; done"}})
+	_, c, _ := serveTest(t, []proc.Config{{Name: "burn", Cmd: "nice -n 19 sh -c 'while :; do :; done'"}})
 	if err := c.Start("burn"); err != nil {
 		t.Fatal(err)
 	}

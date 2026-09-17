@@ -140,7 +140,7 @@ func TestMetricsNoNaNOrInf(t *testing.T) {
 	for name, hist := range histories {
 		for _, mode := range []string{config.ChartBraille, config.ChartBlocks} {
 			t.Run(name+"/"+mode, func(t *testing.T) {
-				out := metricsContent(sel, hist, 100, 20, mode, false)
+				out := metricsContent(sel, hist, nil, 100, 20, mode, false)
 				assertClean(t, out)
 			})
 		}
@@ -159,7 +159,7 @@ func TestMetricsFitsWidth(t *testing.T) {
 
 	for _, w := range []int{40, 60, 120, 200} {
 		for _, mode := range []string{config.ChartBraille, config.ChartBlocks} {
-			out := metricsContent(sel, hist, w, 20, mode, false)
+			out := metricsContent(sel, hist, nil, w, 20, mode, false)
 			for i, line := range strings.Split(out, "\n") {
 				if lw := lipgloss.Width(line); lw > w {
 					t.Fatalf("mode=%s w=%d line %d is %d cells wide: %q", mode, w, i, lw, line)
@@ -208,7 +208,7 @@ func TestMetricsShortPaneDegrades(t *testing.T) {
 	sel := proc.Snapshot{Name: "api", State: proc.Running, CPU: 29, RSS: 29 * 1024 * 1024}
 
 	for h := 20; h >= -1; h-- {
-		out := metricsContent(sel, hist, 80, h, config.ChartBraille, false)
+		out := metricsContent(sel, hist, nil, 80, h, config.ChartBraille, false)
 		lines := strings.Split(out, "\n")
 		switch {
 		case h >= 2*metricsMinRows+3:
@@ -349,7 +349,7 @@ func TestMetricsChartsAreHostScaled(t *testing.T) {
 		for i := range hist {
 			hist[i] = proc.Sample{CPU: cpu, RSS: 1 << 20}
 		}
-		return metricsContent(proc.Snapshot{Name: "p", CPU: cpu}, hist, 80, 20, "braille", false)
+		return metricsContent(proc.Snapshot{Name: "p", CPU: cpu}, hist, nil, 80, 20, "braille", false)
 	}
 	half, full := render(1600), render(3200)
 	if half == full {
@@ -378,8 +378,8 @@ func TestZoomFallsBackToPeakScaling(t *testing.T) {
 	}
 	sel := proc.Snapshot{Name: "api", RSS: hist[len(hist)-1].RSS}
 
-	full := metricsContent(sel, hist, 80, 20, "braille", false)
-	zoomed := metricsContent(sel, hist, 80, 20, "braille", true)
+	full := metricsContent(sel, hist, nil, 80, 20, "braille", false)
+	zoomed := metricsContent(sel, hist, nil, 80, 20, "braille", true)
 	if full == zoomed {
 		t.Fatal("z changed nothing: the charts are still drawn at the same scale")
 	}
@@ -412,7 +412,7 @@ func TestTimelineCaptionAlignsWithThePlot(t *testing.T) {
 	for i := range hist {
 		hist[i] = proc.Sample{CPU: 45, RSS: 2648 << 20}
 	}
-	out := metricsContent(proc.Snapshot{Name: "s", CPU: 45, RSS: 2648 << 20}, hist, 76, 14, "braille", false)
+	out := metricsContent(proc.Snapshot{Name: "s", CPU: 45, RSS: 2648 << 20}, hist, nil, 76, 14, "braille", false)
 	lines := strings.Split(stripANSI(out), "\n")
 
 	var baseline, caption string
@@ -449,7 +449,7 @@ func TestTraceIsContinuousAcrossZeroSamples(t *testing.T) {
 		}
 		hist[i] = proc.Sample{CPU: cpu, RSS: 2648 << 20}
 	}
-	out := stripANSI(metricsContent(proc.Snapshot{Name: "s"}, hist, 76, 14, "braille", false))
+	out := stripANSI(metricsContent(proc.Snapshot{Name: "s"}, hist, nil, 76, 14, "braille", false))
 	for _, l := range strings.Split(out, "\n") {
 		i := strings.Index(l, "┼")
 		if i < 0 {

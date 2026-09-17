@@ -41,7 +41,7 @@ func (m model) metricsContentFor(innerW, innerH int) string {
 	if mode == "" {
 		mode = config.ChartBraille
 	}
-	content := metricsContent(sel, m.history, max(1, innerW), max(1, innerH), mode, m.zoom)
+	content := metricsContent(sel, m.history, m.cores, max(1, innerW), max(1, innerH), mode, m.zoom)
 	if sel.State != proc.Running && sel.State != proc.Starting {
 		// A stopped/failed process still shows its history, dimmed — each
 		// line individually, so the dim style's own reset code can't bleed
@@ -57,11 +57,15 @@ func (m model) metricsContentFor(innerW, innerH int) string {
 }
 
 // metricsContent builds the Metrics view's body: a CPU header+chart and a MEM
-// header+chart. Degrades in a fixed order as innerH shrinks: both charts
-// shrink to metricsMinRows rows, then the timeline caption and MEM's axis
-// labels go, then the charts disappear leaving just the two header lines
-// (which always carry their gauge).
-func metricsContent(sel proc.Snapshot, hist []proc.Sample, innerW, innerH int, mode string, zoom bool) string {
+// header+chart, with the per-core CPU breakdown between the CPU header and
+// the CPU chart. Degrades in a fixed order as innerH shrinks: the per-core
+// block goes first (to its inline form in the CPU header's own gap, then
+// away entirely — see corecpu.go), then both charts shrink to
+// metricsMinRows rows, then the timeline caption and MEM's axis labels go,
+// then the charts disappear leaving just the two header lines (which always
+// carry their gauge). Below coreBlockMinHeight the layout is exactly what it
+// was before the per-core block existed.
+func metricsContent(sel proc.Snapshot, hist []proc.Sample, cores []proc.CoreLoad, innerW, innerH int, mode string, zoom bool) string {
 	cpuVals, rssVals := make([]float64, len(hist)), make([]float64, len(hist))
 	for i, s := range hist {
 		cpuVals[i] = s.CPU
@@ -92,24 +96,41 @@ func metricsContent(sel proc.Snapshot, hist []proc.Sample, innerW, innerH int, m
 	}
 	rssScale := chartScale(hostMem, maxOf(rssVals))
 
-	cpuHeader := metricHeader("CPU", sel.CPU, cpuScale, formatCPUCompactTrim, innerW)
-	rssHeader := metricHeader("MEM", float64(sel.RSS), rssScale, formatMBCompactTrim, innerW)
+	// The per-core block claims its rows before the charts size themselves,
+	// so the charts shrink around it rather than being pushed off the pane.
+	// innerH-6 is exactly what is left once the two headers and two
+	// metricsMinRows charts have theirs, which is what keeps the total at
+	// or under innerH at every height (see the arithmetic below: with
+	// avail >= 6 the body is always exactly avail + len(coreRows) lines).
+	var coreRows []string
+	if innerH >= coreBlockMinHeight {
+		coreRows = coreBlock(cores, hostCores(), innerW, innerH-6)
+	}
+	inline := ""
+	if len(coreRows) == 0 {
+		inline = coreInline(cores, hostCores(),
+			coreInlineBudget(metricHeaderRight(sel.CPU, cpuScale, formatCPUCompactTrim), innerW))
+	}
+	cpuHeader := metricHeader("CPU", inline, sel.CPU, cpuScale, formatCPUCompactTrim, innerW)
+	rssHeader := metricHeader("MEM", "", float64(sel.RSS), rssScale, formatMBCompactTrim, innerW)
 
 	if innerH < 2*metricsMinRows {
 		return cpuHeader + "\n" + rssHeader
 	}
 
-	showExtras := innerH >= 2*metricsMinRows+3
+	avail := innerH - len(coreRows)
+	showExtras := avail >= 2*metricsMinRows+3
 	rows := metricsMinRows
 	if showExtras {
-		rows = metricsMinRows + (innerH-(2*metricsMinRows+3))/2
+		rows = metricsMinRows + (avail-(2*metricsMinRows+3))/2
 	}
 
 	cpuLines := chartLines(cpuVals, cpuScale, innerW, rows, mode, true, formatCPUCompactTrim)
 	rssLines := chartLines(rssVals, rssScale, innerW, rows, mode, showExtras, formatMBCompactTrim)
 
-	lines := make([]string, 0, 3+2*rows)
+	lines := make([]string, 0, 3+2*rows+len(coreRows))
 	lines = append(lines, cpuHeader)
+	lines = append(lines, coreRows...)
 	lines = append(lines, cpuLines...)
 	if showExtras {
 		lines = append(lines, timelineLine(len(hist), innerW, chartGutter(cpuScale, formatCPUCompactTrim, true)))
@@ -119,17 +140,32 @@ func metricsContent(sel proc.Snapshot, hist []proc.Sample, innerW, innerH int, m
 	return strings.Join(lines, "\n")
 }
 
+// metricHeaderRight is the header's right-hand group: "cur <value>", the
+// gauge, and the chart's scale maximum. Split out so the per-core inline
+// form can measure the gap left over before the header is assembled.
+func metricHeaderRight(cur, scale float64, curFmt func(float64) string) string {
+	return fmt.Sprintf("cur %s   %s  %s", curFmt(cur), meter(cur, scale, meterWidth), curFmt(scale))
+}
+
 // metricHeader renders one chart's header line: the series name on the
-// left, "cur <value>", the gauge, and the chart's scale maximum, right
+// left, an optional middle segment (the per-core inline form; "" for MEM),
+// then "cur <value>", the gauge, and the chart's scale maximum, right
 // aligned to innerW. curFmt also formats the scale label, so the two never
 // drift on units/precision.
-func metricHeader(label string, cur, scale float64, curFmt func(float64) string, innerW int) string {
-	right := fmt.Sprintf("cur %s   %s  %s", curFmt(cur), meter(cur, scale, meterWidth), curFmt(scale))
-	pad := innerW - lipgloss.Width(label) - lipgloss.Width(right)
+//
+// middle is dropped rather than allowed to squeeze the two ends together:
+// it is the least important thing on the line.
+func metricHeader(label, middle string, cur, scale float64, curFmt func(float64) string, innerW int) string {
+	right := metricHeaderRight(cur, scale, curFmt)
+	left := label
+	if middle != "" && innerW-lipgloss.Width(label)-lipgloss.Width(middle)-lipgloss.Width(right)-4 >= 0 {
+		left = label + "   " + middle
+	}
+	pad := innerW - lipgloss.Width(left) - lipgloss.Width(right)
 	if pad < 1 {
 		pad = 1
 	}
-	return padCells(label+strings.Repeat(" ", pad)+right, innerW)
+	return padCells(left+strings.Repeat(" ", pad)+right, innerW)
 }
 
 // formatCPUCompactTrim/formatMBCompactTrim reuse the list view's fixed-width
