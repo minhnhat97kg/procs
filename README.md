@@ -40,7 +40,11 @@ the wire protocol.
 The process list nests each waiting process under the dependency actually
 blocking it right now, and carries its age in the current state, its exit code,
 and a live countdown while it sits in restart backoff. CPU and memory are
-coloured by magnitude, log lines by level (ERROR/FATAL red, WARN yellow), and
+coloured by magnitude, log lines by level — ERROR/FATAL take the whole line red and WARN yellow,
+while INFO/DEBUG only dim their timestamp column and mark the level word, so
+the message is what you read; stack frames recede and `Caused by:` stands
+out. A line that already carries its own escape sequences is left exactly as
+the process wrote it. And
 all of it drops back to plain text under `NO_COLOR` or off a TTY.
 
 The Metrics charts are drawn against the **whole machine** — every core and
