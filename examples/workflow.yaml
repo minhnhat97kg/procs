@@ -1,0 +1,19 @@
+# A small local application stack. Run it with:
+#   procs -f examples/workflow.yaml
+
+database:
+  cmd: while true; do echo "[database] ready on :5432"; sleep 3; done
+
+migrate:
+  cmd: echo "[migrate] schema is up to date"
+  depends_on: [database]
+
+api:
+  cmd: while true; do echo "[api] GET /health 200"; sleep 2; done
+  depends_on:
+    migrate:
+      condition: completed_successfully
+
+web:
+  cmd: while true; do echo "[web] ready at http://localhost:3000"; sleep 2; done
+  depends_on: [api]

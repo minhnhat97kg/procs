@@ -1,6 +1,17 @@
 # procs
 
-Dev process manager with a lazygit-style TUI. Reads `procs.yaml`, runs each command in a PTY, and lets you start/stop/restart and read logs from one screen.
+An open-source terminal process manager for local development. Define your
+application stack in `procs.yaml`, then start, monitor, restart, and inspect
+its processes from one place.
+
+## What it does
+
+- Starts services in dependency order and supports readiness checks.
+- Streams logs, tracks process state, and applies restart policies.
+- Runs in an interactive terminal UI or a detached daemon mode.
+- Keeps local development configuration simple and version-controlled.
+
+![procs running a local application stack](docs/assets/workflow-demo.svg)
 
 ```yaml
 api:
@@ -12,6 +23,12 @@ api:
 web:
   cmd: pnpm dev
   depends_on: [api]       # waits until api is running; see docs/configuration.md for one-shot conditions
+```
+
+## Example workflow
+
+```bash
+procs -f examples/workflow.yaml
 ```
 
 ```
