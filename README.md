@@ -11,7 +11,7 @@ its processes from one place.
 - Runs in an interactive terminal UI or a detached daemon mode.
 - Keeps local development configuration simple and version-controlled.
 
-![procs running a local application stack](docs/assets/workflow-demo.svg)
+![procs running a local application stack](examples/demo.gif)
 
 ```yaml
 api:
