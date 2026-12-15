@@ -1,4 +1,4 @@
-module github.com/nhathuynh/procs
+module github.com/minhnhat97kg/procs
 
 go 1.26.4
 

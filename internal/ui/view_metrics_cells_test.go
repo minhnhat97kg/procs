@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"github.com/charmbracelet/lipgloss"
-	"github.com/nhathuynh/procs/internal/proc"
+	"github.com/minhnhat97kg/procs/internal/proc"
 )
 
 // A double-width rune renders two cells but counts as one rune, so a %-*.*s

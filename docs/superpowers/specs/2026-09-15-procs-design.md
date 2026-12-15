@@ -3,7 +3,7 @@
 Process manager cho dev: đọc `procs.yaml`, spawn/quản lý process, TUI kiểu lazygit. Go + bubbletea.
 Không phải debugger. Không phải init system.
 
-Repo: `~/project/procs`, module `github.com/nhathuynh/procs`.
+Repo: `~/project/procs`, module `github.com/minhnhat97kg/procs`.
 
 ## Quyết định đã chốt
 

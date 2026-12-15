@@ -10,7 +10,7 @@ import (
 	"github.com/charmbracelet/bubbles/textinput"
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/nhathuynh/procs/internal/proc"
+	"github.com/minhnhat97kg/procs/internal/proc"
 )
 
 type panel int

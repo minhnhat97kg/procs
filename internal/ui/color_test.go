@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	"github.com/charmbracelet/lipgloss"
-	"github.com/nhathuynh/procs/internal/proc"
+	"github.com/minhnhat97kg/procs/internal/proc"
 )
 
 // TestLogLevelMatchesRealShapes: the three shapes these processes emit are

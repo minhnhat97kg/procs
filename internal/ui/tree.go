@@ -1,6 +1,6 @@
 package ui
 
-import "github.com/nhathuynh/procs/internal/proc"
+import "github.com/minhnhat97kg/procs/internal/proc"
 
 // buildTree lays out procs as a depends_on forest, flattened depth-first into
 // row order. depends_on is a DAG, not a tree: a node with several

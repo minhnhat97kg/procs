@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nhathuynh/procs/internal/proc"
+	"github.com/minhnhat97kg/procs/internal/proc"
 )
 
 func write(t *testing.T, dir, body string) string {

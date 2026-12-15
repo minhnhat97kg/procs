@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"github.com/charmbracelet/lipgloss"
-	"github.com/nhathuynh/procs/internal/proc"
+	"github.com/minhnhat97kg/procs/internal/proc"
 )
 
 // t0 is the fixed clock these tests render against: every age/countdown

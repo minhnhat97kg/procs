@@ -3,7 +3,7 @@ package ui
 import (
 	"runtime"
 
-	"github.com/nhathuynh/procs/internal/proc"
+	"github.com/minhnhat97kg/procs/internal/proc"
 )
 
 // The Metrics charts are scaled against the whole machine — every core and

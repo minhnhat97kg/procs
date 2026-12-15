@@ -13,10 +13,10 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/nhathuynh/procs/internal/config"
-	"github.com/nhathuynh/procs/internal/daemon"
-	"github.com/nhathuynh/procs/internal/proc"
-	"github.com/nhathuynh/procs/internal/ui"
+	"github.com/minhnhat97kg/procs/internal/config"
+	"github.com/minhnhat97kg/procs/internal/daemon"
+	"github.com/minhnhat97kg/procs/internal/proc"
+	"github.com/minhnhat97kg/procs/internal/ui"
 )
 
 const usage = `usage:

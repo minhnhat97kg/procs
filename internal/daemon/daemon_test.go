@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nhathuynh/procs/internal/proc"
+	"github.com/minhnhat97kg/procs/internal/proc"
 )
 
 // The whole point of the package: the UI never learns whether it is talking

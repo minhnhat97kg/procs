@@ -14,8 +14,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nhathuynh/procs/internal/daemon"
-	"github.com/nhathuynh/procs/internal/proc"
+	"github.com/minhnhat97kg/procs/internal/daemon"
+	"github.com/minhnhat97kg/procs/internal/proc"
 )
 
 // These tests drive the real binary, because the interesting half of `procs
@@ -37,7 +37,7 @@ func procsBin(t *testing.T) string {
 			return
 		}
 		builtBin = filepath.Join(dir, "procs")
-		out, err := exec.Command("go", "build", "-o", builtBin, "github.com/nhathuynh/procs/cmd/procs").CombinedOutput()
+		out, err := exec.Command("go", "build", "-o", builtBin, "github.com/minhnhat97kg/procs/cmd/procs").CombinedOutput()
 		if err != nil {
 			buildErr = fmt.Errorf("go build: %v: %s", err, out)
 		}

@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/creack/pty"
-	"github.com/nhathuynh/procs/internal/ring"
+	"github.com/minhnhat97kg/procs/internal/ring"
 )
 
 // sampleInterval is how often the Manager's sampler refreshes CPU/RSS (see

@@ -6,8 +6,8 @@ import (
 	"testing"
 
 	"github.com/charmbracelet/lipgloss"
-	"github.com/nhathuynh/procs/internal/config"
-	"github.com/nhathuynh/procs/internal/proc"
+	"github.com/minhnhat97kg/procs/internal/config"
+	"github.com/minhnhat97kg/procs/internal/proc"
 )
 
 // blockChars is every glyph the "blocks" chart mode can emit, for detecting

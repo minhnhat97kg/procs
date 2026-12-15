@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nhathuynh/procs/internal/config"
-	"github.com/nhathuynh/procs/internal/proc"
+	"github.com/minhnhat97kg/procs/internal/config"
+	"github.com/minhnhat97kg/procs/internal/proc"
 )
 
 // TestConfigReachesSpawnedChild writes a procs.yaml whose cwd is a

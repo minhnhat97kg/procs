@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nhathuynh/procs/internal/proc"
+	"github.com/minhnhat97kg/procs/internal/proc"
 )
 
 // sendQueue is how many pending frames one connection may hold. Events past

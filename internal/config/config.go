@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nhathuynh/procs/internal/proc"
+	"github.com/minhnhat97kg/procs/internal/proc"
 	"gopkg.in/yaml.v3"
 )
 

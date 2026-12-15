@@ -8,7 +8,7 @@ import (
 	"net"
 	"sync"
 
-	"github.com/nhathuynh/procs/internal/proc"
+	"github.com/minhnhat97kg/procs/internal/proc"
 )
 
 // Client is a proc.Backend backed by a daemon on the other end of a unix
